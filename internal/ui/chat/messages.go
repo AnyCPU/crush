@@ -423,11 +423,32 @@ func (a *AssistantInfoItem) renderContent(width int) string {
 		providerName = providerConfig.Name
 	}
 	provider := a.sty.Messages.AssistantInfoProvider.Render(fmt.Sprintf("via %s", providerName))
+	reasoning := ""
+	if finishData.Reasoning != "" {
+		reasoning = a.sty.Messages.AssistantInfoProvider.Render(
+			"with reasoning " + strings.ToLower(common.FormatReasoningEffort(finishData.Reasoning)),
+		)
+	}
 	duration := time.Unix(finishData.Time, 0).Sub(a.lastUserMessageTime)
 	infoMsg := a.sty.Messages.AssistantInfoDuration.Render(fmt.Sprintf("in %s", duration))
-	assistant := fmt.Sprintf("%s %s %s %s", icon, modelFormatted, provider, infoMsg)
-	if savings != "" {
-		assistant = fmt.Sprintf("%s %s", assistant, savings)
+
+	// Adding the reasoning phrase can push the footer past a narrow pane,
+	// so drop it before the duration, which is always worth keeping.
+	build := func(withReasoning bool) string {
+		parts := []string{icon, modelFormatted, provider}
+		if withReasoning && reasoning != "" {
+			parts = append(parts, reasoning)
+		}
+		parts = append(parts, infoMsg)
+		line := strings.Join(parts, " ")
+		if savings != "" {
+			line += " " + savings
+		}
+		return line
+	}
+	assistant := build(true)
+	if reasoning != "" && lipgloss.Width(assistant) > width {
+		assistant = build(false)
 	}
 	return common.Section(a.sty, assistant, width)
 }
@@ -631,7 +652,7 @@ func ExtractMessageItems(sty *styles.Styles, msg *message.Message, toolResults m
 			case message.ShellCommand:
 				items = append(items, NewShellItem(sty, p.Command, p.Output, p.ExitCode))
 			case message.SubAgentReport:
-				items = append(items, NewSubAgentReportItem(sty, p.Label, p.Model, p.Output, p.Failed))
+				items = append(items, NewSubAgentReportItem(sty, p))
 			}
 		}
 		if len(items) > 0 {

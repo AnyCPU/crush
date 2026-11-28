@@ -174,6 +174,18 @@ func TestResetStreamedContentEmpty(t *testing.T) {
 	require.Empty(t, msg.Parts)
 }
 
+func TestSetFinishReasoning(t *testing.T) {
+	t.Parallel()
+
+	msg := &Message{}
+	msg.AddFinish(FinishReasonEndTurn, "", "")
+	msg.SetFinishReasoning("high")
+
+	finish := msg.FinishPart()
+	require.NotNil(t, finish)
+	require.Equal(t, "high", finish.Reasoning)
+}
+
 func TestParseSubAgentReportPromptRoundTrips(t *testing.T) {
 	t.Parallel()
 
@@ -184,6 +196,39 @@ func TestParseSubAgentReportPromptRoundTrips(t *testing.T) {
 
 	_, ok = ParseSubAgentReportPrompt("just a prompt")
 	require.False(t, ok)
+}
+
+func TestParseSubAgentReportPromptKeepsRunState(t *testing.T) {
+	t.Parallel()
+
+	want := SubAgentReport{
+		Label:     "audit",
+		Output:    "done",
+		RunID:     "child#2",
+		State:     SubAgentReportStopped,
+		Detail:    `stopped by "main" agent`,
+		Model:     "mock/reasoner",
+		Reasoning: "high",
+	}
+	got, ok := ParseSubAgentReportPrompt(want.PromptText())
+	require.True(t, ok)
+	require.Equal(t, want, got)
+}
+
+func TestParseSubAgentReportPromptReadsOldForm(t *testing.T) {
+	t.Parallel()
+
+	got, ok := ParseSubAgentReportPrompt("<subagent-report label=\"audit\">\ndone\n</subagent-report>")
+	require.True(t, ok)
+	require.Equal(t, SubAgentReport{Label: "audit", Output: "done"}, got)
+}
+
+func TestSubAgentReportStateFallback(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, SubAgentReportFinished, SubAgentReport{}.ReportState())
+	require.Equal(t, SubAgentReportFailed, SubAgentReport{Failed: true}.ReportState())
+	require.Equal(t, SubAgentReportStopped, SubAgentReport{State: SubAgentReportStopped}.ReportState())
 }
 
 func TestToAIMessage_SignedReasoningReplayed(t *testing.T) {

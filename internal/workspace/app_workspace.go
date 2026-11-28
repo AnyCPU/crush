@@ -173,10 +173,11 @@ func (w *AppWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, comm
 	}, nil
 }
 
-func (w *AppWorkspace) AgentCancel(sessionID string) {
+func (w *AppWorkspace) AgentCancel(sessionID string) error {
 	if w.app.Agent() != nil {
 		w.app.Agent().Cancel(sessionID)
 	}
+	return nil
 }
 
 func (w *AppWorkspace) AgentIsBusy() bool {

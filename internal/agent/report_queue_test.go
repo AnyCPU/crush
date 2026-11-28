@@ -19,7 +19,7 @@ func TestReportIsSavedEvenWhenWakingFails(t *testing.T) {
 	require.NoError(t, err)
 	entry := newDispatchedAgent("betty-review", accessRead, "child", parent.ID, newMockAgent("p", 4096, nil))
 
-	c.reportDispatchResult(entry, fantasy.NewTextResponse("all good"), nil)
+	c.reportDispatchResult(entry, "child#1", fantasy.NewTextResponse("all good"), nil)
 
 	msgs, err := env.messages.List(t.Context(), parent.ID)
 	require.NoError(t, err)
@@ -27,6 +27,8 @@ func TestReportIsSavedEvenWhenWakingFails(t *testing.T) {
 	reports := msgs[0].SubAgentReports()
 	require.Len(t, reports, 1)
 	require.Equal(t, "all good", reports[0].Output)
+	require.Equal(t, "child#1", reports[0].RunID)
+	require.Equal(t, message.SubAgentReportFinished, reports[0].State)
 }
 
 // A report call writes the report when it is delivered.

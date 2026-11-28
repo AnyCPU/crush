@@ -1,6 +1,7 @@
 package dialog
 
 import (
+	"fmt"
 	"os"
 	"strings"
 
@@ -9,6 +10,7 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"github.com/charmbracelet/crush/internal/commands"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -53,10 +55,12 @@ type Commands struct {
 		Close key.Binding
 	}
 
-	sessionID  string
-	hasSession bool
-	hasTodos   bool
-	hasQueue   bool
+	sessionID          string
+	hasSession         bool
+	hasTodos           bool
+	hasQueue           bool
+	taskCount          int
+	canToggleSubagents bool
 	// transparent is whether the background color is off on screen,
 	// which a host theme can make differ from the config.
 	transparent bool
@@ -80,19 +84,22 @@ type Commands struct {
 
 var _ Dialog = (*Commands)(nil)
 
-// NewCommands creates a new commands dialog. transparent is whether the
-// background color is currently off on screen.
-func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, hasQueue, transparent bool, customCommands []commands.CustomCommand, mcpPrompts []commands.MCPPrompt) (*Commands, error) {
+// NewCommands creates a new commands dialog. canToggleSubagents reports
+// whether the sidebar Subagents widget is currently displayable, and
+// transparent is whether the background color is currently off on screen.
+func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, hasQueue bool, taskCount int, canToggleSubagents, transparent bool, customCommands []commands.CustomCommand, mcpPrompts []commands.MCPPrompt) (*Commands, error) {
 	c := &Commands{
-		com:            com,
-		selected:       SystemCommands,
-		sessionID:      sessionID,
-		hasSession:     hasSession,
-		hasTodos:       hasTodos,
-		hasQueue:       hasQueue,
-		transparent:    transparent,
-		customCommands: customCommands,
-		mcpPrompts:     mcpPrompts,
+		com:                com,
+		selected:           SystemCommands,
+		sessionID:          sessionID,
+		hasSession:         hasSession,
+		hasTodos:           hasTodos,
+		hasQueue:           hasQueue,
+		taskCount:          taskCount,
+		canToggleSubagents: canToggleSubagents,
+		transparent:        transparent,
+		customCommands:     customCommands,
+		mcpPrompts:         mcpPrompts,
 	}
 
 	help := help.New()
@@ -461,6 +468,13 @@ func (c *Commands) defaultCommands() []*CommandItem {
 	// Only show compact command if there's an active session
 	if c.hasSession {
 		commands = append(commands, NewCommandItem(c.com.Styles, "summarize", "Summarize Session", "", ActionSummarize{SessionID: c.sessionID}))
+		tasksLabel := "Tasks"
+		if c.taskCount > 0 {
+			tasksLabel = fmt.Sprintf("Tasks (%d running)", c.taskCount)
+		}
+		commands = append(commands, NewCommandItem(
+			c.com.Styles, "tasks", tasksLabel, "alt+t", ActionOpenDialog{TasksID},
+		).WithAliases("subagents", "agents").WithDescription("Subagent tasks"))
 	}
 
 	// Add reasoning toggle for models that support it
@@ -473,16 +487,17 @@ func (c *Commands) defaultCommands() []*CommandItem {
 			effortLevels := model.ReasoningEffortLevels()
 
 			// Anthropic models: thinking toggle
-			if len(effortLevels) == 0 {
+			if len(effortLevels) == 0 && model.Reasoning.Thinking == catwalk.ThinkingToggleable {
 				status := "Enable"
 				if selectedModel.Think {
 					status = "Disable"
 				}
-				commands = append(commands, NewCommandItem(c.com.Styles, "toggle_thinking", status+" Thinking Mode", "", ActionToggleThinking{}))
+				commands = append(commands, NewCommandItem(c.com.Styles, "toggle_thinking", status+" Thinking Mode", "alt+e", ActionToggleThinking{}))
 			}
 
-			// OpenAI models: reasoning effort dialog
+			// OpenAI models: cycle or select reasoning effort
 			if len(effortLevels) > 0 {
+				commands = append(commands, NewCommandItem(c.com.Styles, "cycle_reasoning_effort", "Cycle Reasoning Effort", "alt+e", ActionCycleReasoningEffort{}))
 				commands = append(commands, NewCommandItem(c.com.Styles, "select_reasoning_effort", "Select Reasoning Effort", "", ActionOpenDialog{
 					DialogID: ReasoningID,
 				}))
@@ -492,6 +507,11 @@ func (c *Commands) defaultCommands() []*CommandItem {
 	// Only show toggle compact mode command if window width is larger than compact breakpoint (120)
 	if c.windowWidth >= sidebarCompactModeBreakpoint && c.hasSession {
 		commands = append(commands, NewCommandItem(c.com.Styles, "toggle_sidebar", "Toggle Sidebar", "ctrl+b", ActionToggleCompactMode{}))
+	}
+	if c.canToggleSubagents {
+		commands = append(commands, NewCommandItem(
+			c.com.Styles, "toggle_subagents", "Toggle Subagents", "alt+shift+t", ActionToggleSubagents{},
+		).WithDescription("Collapse or expand the sidebar subagents widget"))
 	}
 	if c.hasSession {
 		cfgPrime := c.com.Config()

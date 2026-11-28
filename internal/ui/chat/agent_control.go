@@ -4,12 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
-	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/agent"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 )
 
@@ -37,7 +37,14 @@ func (r *AgentControlToolRenderContext) RenderTool(sty *styles.Styles, width int
 	label, prose := agentControlParts(opts.ToolCall)
 	var header string
 	if label != "" {
-		header = subagentHeader(sty, opts.Status, name, label, sendRunModel(opts), cappedWidth, opts)
+		model, reasoning := runInfoFromResult(opts.Result)
+		header = subagentHeader(sty, subagentHeaderInfo{
+			Status:    opts.Status,
+			Name:      name,
+			Label:     label,
+			Model:     model,
+			Reasoning: reasoning,
+		}, cappedWidth, opts)
 	} else {
 		header = toolHeader(sty, opts.Status, name, cappedWidth, opts)
 	}
@@ -61,18 +68,6 @@ func (r *AgentControlToolRenderContext) RenderTool(sty *styles.Styles, width int
 		return joinToolParts(header, body)
 	}
 	return header
-}
-
-// sendRunModel is the model a follow-up moved its subagent to, if it did.
-func sendRunModel(opts *ToolRenderOpts) string {
-	if opts.ToolCall.Name != agent.AgentSendToolName || !opts.HasResult() || opts.Result.Metadata == "" {
-		return ""
-	}
-	var meta agent.AgentSendResponseMetadata
-	if json.Unmarshal([]byte(opts.Result.Metadata), &meta) != nil {
-		return ""
-	}
-	return meta.RunModel
 }
 
 // agentControlParts returns the addressed label and the prose to show: a message, a stop reason, or none.
@@ -108,61 +103,37 @@ func agentMessageContent(sty *styles.Styles, text string, width int, expanded bo
 	return strings.Join(append(lines[:maxLines], hidden), "\n")
 }
 
-// agentStatusRows draws an agent_status result as one aligned row per
-// subagent, or returns "" when the result carries no status metadata.
+// agentStatusRows draws an agent_status result as an aligned two-line row
+// per subagent, or returns "" when the result carries no status metadata.
 func agentStatusRows(sty *styles.Styles, result *message.ToolResult, width int) string {
 	var meta agent.AgentStatusResponseMetadata
 	if result == nil || json.Unmarshal([]byte(result.Metadata), &meta) != nil || len(meta.Agents) == 0 {
 		return ""
 	}
-	names := make([]string, len(meta.Agents))
-	nameWidth := 0
+	tasks := make([]common.AgentTask, len(meta.Agents))
 	for i, a := range meta.Agents {
-		names[i] = RenderSubagentName(sty, a.Label)
-		nameWidth = max(nameWidth, lipgloss.Width(names[i]))
+		tasks[i] = common.AgentTask{
+			Label:          a.Label,
+			State:          a.State,
+			Detail:         a.Detail,
+			Access:         a.Access,
+			ToolCalls:      a.ToolCalls,
+			Timing:         a.Timing,
+			Model:          a.Model,
+			Reasoning:      a.Reasoning,
+			ModelName:      a.ModelName,
+			ProviderName:   a.ProviderName,
+			ContextWindow:  a.ContextWindow,
+			ContextUsed:    a.ContextUsed,
+			EstimatedUsage: a.EstimatedUsage,
+			Compacted:      a.Compacted,
+			Cost:           a.Cost,
+			HasUsage:       a.HasUsage,
+		}
 	}
-	rows := make([]string, len(meta.Agents))
-	for i, a := range meta.Agents {
-		state := string(a.State)
-		if a.Detail != "" {
-			state += " (" + a.Detail + ")"
-		}
-		if a.Timing != "" {
-			state += " " + a.Timing
-		}
-		facts := []string{state, toolCallCount(a.ToolCalls)}
-		if a.Access == "write" {
-			facts = append(facts, "can write")
-		}
-		if a.Cost > 0 {
-			facts = append(facts, fmt.Sprintf("$%.2f", a.Cost))
-		}
-		row := fmt.Sprintf("%s %s  %s",
-			agentStateIcon(sty, a.State),
-			names[i]+strings.Repeat(" ", nameWidth-lipgloss.Width(names[i])),
-			sty.Tool.ParamMain.Render(strings.Join(facts, " · ")),
-		)
-		rows[i] = ansi.Truncate(row, width, "…")
-	}
-	return strings.Join(rows, "\n")
-}
-
-func toolCallCount(n int) string {
-	if n == 1 {
-		return "1 tool call"
-	}
-	return fmt.Sprintf("%d tool calls", n)
+	return common.AgentTaskRows(sty, tasks, width, time.Now())
 }
 
 func agentStateIcon(sty *styles.Styles, state agent.SubagentState) string {
-	switch state {
-	case agent.SubagentFinished:
-		return toolIcon(sty, ToolStatusSuccess)
-	case agent.SubagentRunning, agent.SubagentStopping:
-		return toolIcon(sty, ToolStatusRunning)
-	case agent.SubagentStopped:
-		return toolIcon(sty, ToolStatusCanceled)
-	default:
-		return toolIcon(sty, ToolStatusError)
-	}
+	return common.AgentStateIcon(sty, state)
 }

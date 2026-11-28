@@ -22,10 +22,15 @@ func renderPlain(t *testing.T, item MessageItem) []string {
 func TestSubagentReportAlignsWithHeader(t *testing.T) {
 	t.Parallel()
 	sty := styles.CharmtonePantera()
-	item := NewSubAgentReportItem(&sty, "bjorn-date-impl", "hyper/glm-5", "All done.", false)
+	item := NewSubAgentReportItem(&sty, message.SubAgentReport{
+		Label:     "bjorn-date-impl",
+		Model:     "hyper/glm-5",
+		Reasoning: "high",
+		Output:    "All done.",
+	})
 	lines := renderPlain(t, item)
 
-	require.Contains(t, lines[0], "Subagent Report → Björn date-impl (model=hyper/glm-5)")
+	require.Contains(t, lines[0], "Subagent Report → Björn date-impl (model=hyper/glm-5 · reasoning=high)")
 	headerText := ansi.StringWidth(lines[0][:strings.Index(lines[0], "Subagent Report")])
 	body := lines[2]
 	require.Equal(t, headerText, len(body)-len(strings.TrimLeft(body, " ")), "body: %q", body)
@@ -66,10 +71,10 @@ func TestDispatchHeaderShowsRunModel(t *testing.T) {
 	}, &message.ToolResult{
 		ToolCallID: "call-1",
 		Content:    `Started subagent "audit".`,
-		Metadata:   `{"label":"sasha-audit","run_model":"hyper/glm-5"}`,
+		Metadata:   `{"label":"sasha-audit","run_model":"hyper/glm-5","run_reasoning":"max"}`,
 	}, false, "/tmp")
 	lines := renderPlain(t, item)
-	require.Contains(t, lines[0], "Create Subagent → Sasha audit (model=hyper/glm-5)")
+	require.Contains(t, lines[0], "Create Subagent → Sasha audit (model=hyper/glm-5 · reasoning=max)")
 }
 
 // A long model name on a narrow pane is what hid the override's model: the
@@ -77,12 +82,19 @@ func TestDispatchHeaderShowsRunModel(t *testing.T) {
 func TestSubagentHeaderKeepsLongModelOnNarrowPane(t *testing.T) {
 	t.Parallel()
 	sty := styles.CharmtonePantera()
-	h := ansi.Strip(subagentHeader(&sty, ToolStatusSuccess, "Create Subagent", "smoke-override", "anthropic/claude-haiku-4-5-20251001", 72, nil))
+	h := ansi.Strip(subagentHeader(&sty, subagentHeaderInfo{
+		Status: ToolStatusSuccess,
+		Name:   "Create Subagent",
+		Label:  "smoke-override",
+		Model:  "anthropic/claude-haiku-4-5-20251001",
+	}, 72, nil))
 	require.Contains(t, h, "(model=")
 	require.LessOrEqual(t, ansi.StringWidth(h), 72)
 }
 
-// agent_status draws one aligned row per subagent from its metadata.
+// agent_status draws a two-line row per subagent from its metadata, with
+// usage details on the second line so narrow transcripts keep cost and
+// context.
 func TestAgentStatusRendersRows(t *testing.T) {
 	t.Parallel()
 	sty := styles.CharmtonePantera()
@@ -91,16 +103,52 @@ func TestAgentStatusRendersRows(t *testing.T) {
 	}, &message.ToolResult{
 		ToolCallID: "call-1",
 		Content:    "- a: finished",
-		Metadata:   `{"agents":[{"label":"betty-a","state":"finished","timing":"5m ago","access":"read","tool_calls":2},{"label":"sasha-long-label","state":"running","timing":"for 1m","access":"write","tool_calls":1}]}`,
+		Metadata: `{"agents":[
+			{"label":"betty-a","state":"finished","timing":"5m ago","access":"read","tool_calls":2,
+			 "model":"mock/reasoner","reasoning":"high","model_name":"Mock Reasoner",
+			 "provider_name":"Mock","context_window":200000,"context_used":84200,
+			 "has_usage":true,"cost":0.12},
+			{"label":"sasha-long-label","state":"running","timing":"for 1m","access":"write","tool_calls":1}
+		]}`,
 	}, false, "/tmp")
 	lines := renderPlain(t, item)
 
-	require.NotContains(t, lines[0], "→", "a status of every subagent names no target")
-	a, long := lines[2], lines[3]
-	require.Contains(t, a, "✓ Betty a")
-	require.Contains(t, a, "finished 5m ago · 2 tool calls")
-	require.Contains(t, long, "running for 1m · 1 tool call · can write")
-	require.Equal(t, strings.Index(a, "finished"), strings.Index(long, "running"), "states line up")
+	var bettyLine, bettyDetail, sashaLine string
+	for i, line := range lines {
+		if strings.Contains(line, "Betty a") && i+1 < len(lines) {
+			bettyLine, bettyDetail = line, lines[i+1]
+		}
+		if strings.Contains(line, "Sasha") {
+			sashaLine = line
+		}
+	}
+	require.NotEmpty(t, bettyLine)
+	require.NotEmpty(t, sashaLine)
+	require.Contains(t, bettyLine, "finished 5m ago · 2 tool calls · $0.12")
+	require.Contains(t, bettyDetail, "Mock Reasoner via Mock · reasoning high · 42% (84200)")
+	require.Contains(t, sashaLine, "running for 1m · 1 tool call · can write")
+	require.NotContains(t, bettyDetail, "model=")
+	require.NotContains(t, bettyDetail, "reasoning=")
+	require.Equal(t, strings.Index(bettyLine, "finished"), strings.Index(sashaLine, "running"), "states line up")
+}
+
+func TestAgentStatusRowsKeepUsageAtNarrowWidths(t *testing.T) {
+	t.Parallel()
+	sty := styles.CharmtonePantera()
+	result := &message.ToolResult{
+		Metadata: `{"agents":[{"label":"betty-a","state":"running","timing":"for 2m","access":"read",
+			"tool_calls":3,"reasoning":"high","model_name":"Claude Sonnet 4.5",
+			"provider_name":"Anthropic","context_window":200000,"context_used":84200,
+			"has_usage":true,"cost":0.12}]}`,
+	}
+	for _, width := range []int{76, 118} {
+		rows := ansi.Strip(agentStatusRows(&sty, result, width))
+		require.Contains(t, rows, "$0.12")
+		require.Contains(t, rows, "(84200)")
+		for _, line := range strings.Split(rows, "\n") {
+			require.LessOrEqual(t, ansi.StringWidth(line), width, "line %q", line)
+		}
+	}
 }
 
 // A stopped subagent was stopped on purpose, so it reads as canceled, not failed.
@@ -116,7 +164,7 @@ func TestSubagentReportHasNoBlankTail(t *testing.T) {
 	t.Parallel()
 	sty := styles.CharmtonePantera()
 	for _, out := range []string{"Done.\n\nAll good.", "Contents:\n\n```\na\nb\n```"} {
-		lines := renderPlain(t, NewSubAgentReportItem(&sty, "x", "", out, false))
+		lines := renderPlain(t, NewSubAgentReportItem(&sty, message.SubAgentReport{Label: "x", Output: out}))
 		require.NotEmpty(t, strings.TrimSpace(lines[len(lines)-1]), "%q", out)
 	}
 }
@@ -169,4 +217,19 @@ func TestDispatchCollapsesOlderToolCalls(t *testing.T) {
 	out = strings.Join(renderPlain(t, item), "\n")
 	require.NotContains(t, out, "earlier tool calls")
 	require.Contains(t, out, "f00.go")
+}
+
+// Old status metadata has no display fields or usage flag. The row falls
+// back to the raw model reference and does not invent cost or context.
+func TestAgentStatusRowsFallBackToRawModel(t *testing.T) {
+	t.Parallel()
+	sty := styles.CharmtonePantera()
+	result := &message.ToolResult{
+		Metadata: `{"agents":[{"label":"old","state":"finished","access":"read","tool_calls":1,"model":"mock/old","reasoning":"low"}]}`,
+	}
+	rows := ansi.Strip(agentStatusRows(&sty, result, 100))
+	require.Contains(t, rows, "mock/old · reasoning low")
+	require.NotContains(t, rows, "model=")
+	require.NotContains(t, rows, "reasoning=")
+	require.NotContains(t, rows, "$")
 }

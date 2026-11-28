@@ -78,3 +78,53 @@ func TestConfig_ValidateReasoningEffort(t *testing.T) {
 		require.Error(t, cfg.ValidateReasoningEffort("openai", "gpt-5", ""))
 	})
 }
+
+func TestEffectiveReasoningEffort(t *testing.T) {
+	t.Parallel()
+
+	reasoner := catwalk.Model{
+		ID: "reasoner",
+		Reasoning: catwalk.Reasoning{
+			Thinking:           catwalk.ThinkingToggleable,
+			EffortLevels:       catwalk.NewEffortLevels("low", "medium", "high"),
+			DefaultEffortLevel: "medium",
+		},
+	}
+
+	t.Run("selected effort wins when supported", func(t *testing.T) {
+		t.Parallel()
+		require.Equal(t, "high", EffectiveReasoningEffort(reasoner, SelectedModel{ReasoningEffort: "high"}))
+	})
+
+	t.Run("unsupported selected effort falls back to default", func(t *testing.T) {
+		t.Parallel()
+		require.Equal(t, "medium", EffectiveReasoningEffort(reasoner, SelectedModel{ReasoningEffort: "ultra"}))
+	})
+
+	t.Run("empty selected effort uses default", func(t *testing.T) {
+		t.Parallel()
+		require.Equal(t, "medium", EffectiveReasoningEffort(reasoner, SelectedModel{}))
+	})
+
+	t.Run("invalid default falls back to the first level", func(t *testing.T) {
+		t.Parallel()
+		model := reasoner
+		model.Reasoning.DefaultEffortLevel = "ultra"
+		require.Equal(t, "low", EffectiveReasoningEffort(model, SelectedModel{ReasoningEffort: "ultra"}))
+	})
+
+	t.Run("model without levels returns empty", func(t *testing.T) {
+		t.Parallel()
+		model := catwalk.Model{Reasoning: catwalk.Reasoning{Thinking: catwalk.ThinkingToggleable}}
+		require.Empty(t, EffectiveReasoningEffort(model, SelectedModel{ReasoningEffort: "high"}))
+	})
+
+	t.Run("model that cannot reason returns empty", func(t *testing.T) {
+		t.Parallel()
+		model := catwalk.Model{Reasoning: catwalk.Reasoning{
+			Thinking:     catwalk.ThinkingNever,
+			EffortLevels: catwalk.NewEffortLevels("low", "high"),
+		}}
+		require.Empty(t, EffectiveReasoningEffort(model, SelectedModel{ReasoningEffort: "high"}))
+	})
+}

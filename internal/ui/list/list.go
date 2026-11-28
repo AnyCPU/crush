@@ -1,6 +1,7 @@
 package list
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -624,14 +625,43 @@ func (l *List) PrependItems(items ...Item) {
 
 // SetItems sets the items in the list. Cache entries for items that
 // remain after the swap are preserved; entries for removed items are
-// dropped.
+// dropped. Swapping in the same items keeps the current scroll position,
+// since a re-render sets the same filtered slice every frame.
 func (l *List) SetItems(items ...Item) {
+	same := slices.Equal(l.items, items)
 	l.items = items
 	l.selectedIdx = min(l.selectedIdx, len(l.items)-1)
-	l.offsetIdx = min(l.offsetIdx, len(l.items)-1)
-	l.offsetLine = 0
+	l.offsetIdx = max(0, min(l.offsetIdx, len(l.items)-1))
+	if !same {
+		l.offsetLine = 0
+	}
 	l.retainCacheFor(items)
 	l.totalHeightValid = false
+}
+
+// RestoreOffset puts the viewport back at a scroll position, clamped to the
+// items that exist now.
+func (l *List) RestoreOffset(offsetIdx, offsetLine int) {
+	if len(l.items) == 0 {
+		l.offsetIdx, l.offsetLine = 0, 0
+		return
+	}
+	l.offsetIdx = max(0, min(offsetIdx, len(l.items)-1))
+	l.offsetLine = max(0, offsetLine)
+}
+
+// VisibleItems returns the items the viewport can show, first partially
+// visible one included.
+func (l *List) VisibleItems() []Item {
+	if len(l.items) == 0 {
+		return nil
+	}
+	start, end := l.VisibleItemIndices()
+	items := make([]Item, 0, end-start+1)
+	for idx := start; idx <= end && idx < len(l.items); idx++ {
+		items = append(items, l.items[idx])
+	}
+	return items
 }
 
 // AppendItems appends items to the list.

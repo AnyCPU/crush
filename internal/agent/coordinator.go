@@ -557,24 +557,8 @@ func (c *coordinator) syncSessionChannel(ctx context.Context, sessionID, channel
 }
 
 // effectiveReasoningEffort returns the reasoning effort to apply for provider calls.
-// It prefers the user-selected effort when valid, otherwise the model default when
-// valid, and finally falls back to the first configured reasoning level.
 func effectiveReasoningEffort(model Model) string {
-	if !model.CatwalkCfg.CanReason() {
-		return ""
-	}
-
-	levels := model.CatwalkCfg.ReasoningEffortLevels()
-	if effort := model.ModelCfg.ReasoningEffort; effort != "" && slices.Contains(levels, effort) {
-		return effort
-	}
-	if effort := model.CatwalkCfg.Reasoning.DefaultEffortLevel; effort != "" && slices.Contains(levels, effort) {
-		return effort
-	}
-	if len(levels) > 0 {
-		return levels[0]
-	}
-	return ""
+	return config.EffectiveReasoningEffort(model.CatwalkCfg, model.ModelCfg)
 }
 
 func getProviderOptions(model Model, providerCfg config.ProviderConfig) fantasy.ProviderOptions {

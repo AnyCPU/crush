@@ -32,6 +32,21 @@ type ActionOpenDialog struct {
 	DialogID string
 }
 
+// ActionFocusTask asks the main UI to close the Tasks dialog and scroll to
+// the task's dispatch item.
+type ActionFocusTask struct {
+	Label string
+	RunID string
+}
+
+// ActionStopTask asks the main UI to stop the run named by its identity. A
+// label alone is not a target.
+type ActionStopTask struct {
+	Label          string
+	RunID          string
+	ChildSessionID string
+}
+
 // ActionSelectSession is a message indicating a session has been selected.
 type ActionSelectSession struct {
 	Session session.Session
@@ -51,7 +66,9 @@ type (
 	ActionToggleHelp              struct{}
 	ActionToggleCompactMode       struct{}
 	ActionToggleThinking          struct{}
+	ActionCycleReasoningEffort    struct{}
 	ActionTogglePills             struct{}
+	ActionToggleSubagents         struct{}
 	ActionExternalEditor          struct{}
 	ActionToggleYoloMode          struct{}
 	ActionToggleSysadminMode      struct{}

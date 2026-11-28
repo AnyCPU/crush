@@ -1013,6 +1013,28 @@ func (c *Config) ValidateReasoningEffort(provider, modelID, effort string) error
 	)
 }
 
+// EffectiveReasoningEffort returns the reasoning effort to use for a model.
+// The selected effort wins when the model supports it, then the model's
+// default, then the first configured level. It returns "" when the model
+// cannot reason or declares no effort levels.
+func EffectiveReasoningEffort(model catwalk.Model, sel SelectedModel) string {
+	if !model.CanReason() {
+		return ""
+	}
+
+	levels := model.ReasoningEffortLevels()
+	if effort := sel.ReasoningEffort; effort != "" && slices.Contains(levels, effort) {
+		return effort
+	}
+	if effort := model.Reasoning.DefaultEffortLevel; effort != "" && slices.Contains(levels, effort) {
+		return effort
+	}
+	if len(levels) > 0 {
+		return levels[0]
+	}
+	return ""
+}
+
 // IsModelAvailable returns true if the provider is enabled and the model
 // exists in its catalog. Unlike GetModel, it rejects disabled providers.
 func (c *Config) IsModelAvailable(provider, model string) bool {

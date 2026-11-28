@@ -151,6 +151,9 @@ type Finish struct {
 	Time    int64        `json:"time"`
 	Message string       `json:"message,omitempty"`
 	Details string       `json:"details,omitempty"`
+	// Reasoning is the effort level in effect for this turn, for display.
+	// It is empty when the model has no reasoning levels.
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 func (Finish) isPart() {}
@@ -191,6 +194,17 @@ func (m *Message) ShellCommands() []ShellCommand {
 	return cmds
 }
 
+// SubAgentReportState is the outcome a report records, for display and
+// routing. The zero value means a report that predates the field.
+type SubAgentReportState string
+
+const (
+	SubAgentReportFinished    SubAgentReportState = "finished"
+	SubAgentReportFailed      SubAgentReportState = "failed"
+	SubAgentReportStopped     SubAgentReportState = "stopped"
+	SubAgentReportInterrupted SubAgentReportState = "interrupted"
+)
+
 // SubAgentReport stores the result a detached subagent reported back, as a
 // distinct content part so the UI can render it as a subagent result rather
 // than as something the user typed.
@@ -198,34 +212,141 @@ type SubAgentReport struct {
 	Label  string `json:"label"`
 	Output string `json:"output"`
 	Failed bool   `json:"failed,omitempty"`
+	// RunID names the run that produced this report, so a report that lands
+	// late cannot settle a newer run of the same subagent.
+	RunID string `json:"run_id,omitempty"`
+	// State is the recorded outcome. Empty on old reports, where Failed is
+	// the only signal.
+	State SubAgentReportState `json:"state,omitempty"`
+	// Detail explains a non-finished state, such as a stop reason.
+	Detail string `json:"detail,omitempty"`
 	// Model is provider/model, for display.
 	Model string `json:"model,omitempty"`
+	// Reasoning is the effort in effect, for display; empty when the
+	// model has no effort levels.
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 func (SubAgentReport) isPart() {}
 
+// ReportState returns the outcome the report records. Old reports, which
+// predate State, fall back to Failed.
+func (r SubAgentReport) ReportState() SubAgentReportState {
+	if r.State != "" {
+		return r.State
+	}
+	if r.Failed {
+		return SubAgentReportFailed
+	}
+	return SubAgentReportFinished
+}
+
 // PromptText is the report as the model reads it.
 func (r SubAgentReport) PromptText() string {
-	return fmt.Sprintf("<subagent-report label=%q>\n%s\n</subagent-report>", r.Label, r.Output)
+	var b strings.Builder
+	b.WriteString("<subagent-report")
+	for _, attr := range [...]struct {
+		key, value string
+	}{
+		{"label", r.Label},
+		{"run", r.RunID},
+		{"state", string(r.State)},
+		{"detail", r.Detail},
+		{"model", r.Model},
+		{"reasoning", r.Reasoning},
+	} {
+		if attr.value == "" {
+			continue
+		}
+		fmt.Fprintf(&b, " %s=%q", attr.key, attr.value)
+	}
+	b.WriteString(">\n")
+	b.WriteString(r.Output)
+	b.WriteString("\n</subagent-report>")
+	return b.String()
 }
 
 // ParseSubAgentReportPrompt recovers a report from its PromptText, for
 // places such as the prompt queue that only carry the text.
 func ParseSubAgentReportPrompt(prompt string) (SubAgentReport, bool) {
-	const prefix, suffix = "<subagent-report label=", "\n</subagent-report>"
+	const (
+		prefix = "<subagent-report"
+		suffix = "\n</subagent-report>"
+	)
 	rest, ok := strings.CutPrefix(prompt, prefix)
 	if !ok {
 		return SubAgentReport{}, false
 	}
-	quoted, output, ok := strings.Cut(rest, ">\n")
+	header, output, ok := strings.Cut(rest, ">\n")
 	if !ok {
 		return SubAgentReport{}, false
 	}
-	label, err := strconv.Unquote(quoted)
-	if err != nil {
+	output, ok = strings.CutSuffix(output, suffix)
+	if !ok {
 		return SubAgentReport{}, false
 	}
-	return SubAgentReport{Label: label, Output: strings.TrimSuffix(output, suffix)}, true
+	report, ok := parseSubAgentReportAttrs(header)
+	if !ok {
+		return SubAgentReport{}, false
+	}
+	report.Output = output
+	return report, true
+}
+
+// parseSubAgentReportAttrs reads the key="value" pairs on an opening
+// subagent-report tag. Unknown attributes are ignored, so a newer writer
+// still yields a usable report.
+func parseSubAgentReportAttrs(header string) (SubAgentReport, bool) {
+	var report SubAgentReport
+	for {
+		header = strings.TrimLeft(header, " ")
+		if header == "" {
+			return report, true
+		}
+		key, rest, ok := strings.Cut(header, "=")
+		if !ok || key == "" {
+			return SubAgentReport{}, false
+		}
+		value, rest, ok := cutGoQuoted(rest)
+		if !ok {
+			return SubAgentReport{}, false
+		}
+		switch key {
+		case "label":
+			report.Label = value
+		case "run":
+			report.RunID = value
+		case "state":
+			report.State = SubAgentReportState(value)
+		case "detail":
+			report.Detail = value
+		case "model":
+			report.Model = value
+		case "reasoning":
+			report.Reasoning = value
+		}
+		header = rest
+	}
+}
+
+// cutGoQuoted cuts one Go-quoted string literal from the front of s.
+func cutGoQuoted(s string) (value, rest string, ok bool) {
+	if s == "" || s[0] != '"' {
+		return "", s, false
+	}
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			value, err := strconv.Unquote(s[:i+1])
+			if err != nil {
+				return "", s, false
+			}
+			return value, s[i+1:], true
+		}
+	}
+	return "", s, false
 }
 
 // HasSubAgentReport reports whether the message contains any SubAgentReport parts.
@@ -595,6 +716,17 @@ func (m *Message) AddFinishAt(reason FinishReason, message, details string, at i
 		}
 	}
 	m.Parts = append(m.Parts, Finish{Reason: reason, Time: at, Message: message, Details: details})
+}
+
+// SetFinishReasoning records the reasoning effort that produced the turn.
+func (m *Message) SetFinishReasoning(reasoning string) {
+	for i, part := range m.Parts {
+		if finish, ok := part.(Finish); ok {
+			finish.Reasoning = reasoning
+			m.Parts[i] = finish
+			return
+		}
+	}
 }
 
 func (m *Message) AddImageURL(url, detail string) {

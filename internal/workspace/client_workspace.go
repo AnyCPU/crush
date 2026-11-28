@@ -326,8 +326,15 @@ func (w *ClientWorkspace) AgentRunShellCommand(ctx context.Context, sessionID, c
 	return w.client.RunShellCommand(ctx, w.workspaceID(), sessionID, command, termWidth, isFirstMessage)
 }
 
-func (w *ClientWorkspace) AgentCancel(sessionID string) {
-	_ = w.client.CancelAgentSession(context.Background(), w.workspaceID(), sessionID)
+// agentCancelTimeout bounds a cancel request. The client's HTTP timeout is
+// zero, so a connected but unresponsive server would otherwise hang the
+// caller.
+const agentCancelTimeout = 5 * time.Second
+
+func (w *ClientWorkspace) AgentCancel(sessionID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), agentCancelTimeout)
+	defer cancel()
+	return w.client.CancelAgentSession(ctx, w.workspaceID(), sessionID)
 }
 
 func (w *ClientWorkspace) AgentIsBusy() bool {
@@ -1716,10 +1723,11 @@ func protoToMessage(m proto.Message) message.Message {
 			})
 		case proto.Finish:
 			msg.Parts = append(msg.Parts, message.Finish{
-				Reason:  message.FinishReason(v.Reason),
-				Time:    v.Time,
-				Message: v.Message,
-				Details: v.Details,
+				Reason:    message.FinishReason(v.Reason),
+				Time:      v.Time,
+				Message:   v.Message,
+				Details:   v.Details,
+				Reasoning: v.Reasoning,
 			})
 		case proto.ImageURLContent:
 			msg.Parts = append(msg.Parts, message.ImageURLContent{URL: v.URL, Detail: v.Detail})
@@ -1733,10 +1741,14 @@ func protoToMessage(m proto.Message) message.Message {
 			})
 		case proto.SubAgentReport:
 			msg.Parts = append(msg.Parts, message.SubAgentReport{
-				Label:  v.Label,
-				Output: v.Output,
-				Failed: v.Failed,
-				Model:  v.Model,
+				Label:     v.Label,
+				Output:    v.Output,
+				Failed:    v.Failed,
+				RunID:     v.RunID,
+				State:     v.State,
+				Detail:    v.Detail,
+				Model:     v.Model,
+				Reasoning: v.Reasoning,
 			})
 		}
 	}

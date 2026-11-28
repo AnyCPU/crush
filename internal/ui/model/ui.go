@@ -232,6 +232,14 @@ type UI struct {
 	session      *session.Session
 	sessionFiles []SessionFile
 
+	// childSessions caches usage for the open session's subagents by child
+	// session ID. Epochs invalidate in-flight fetches that raced an event.
+	childSessions          map[string]childUsage
+	childSessionEpochs     map[string]uint64
+	childSessionGeneration uint64
+	// tasks is the revision-gated index of the session's subagent runs.
+	tasks taskIndex
+
 	// keeps track of read files while we don't have a session id
 	sessionFileReads []string
 
@@ -522,10 +530,14 @@ type UI struct {
 	hoverX        int
 	hoverY        int
 
+	// subAgentsCollapsed hides the sidebar Subagents rows while keeping its
+	// header visible. It is a view preference for the app run.
+	subAgentsCollapsed bool
+
 	// subAgentsRunning is how many subagents were still working as of the
-	// last update. Counting them walks the whole transcript, and the header
-	// needs the number on every frame, so it is counted once per update
-	// rather than once per frame.
+	// last update. Counting them walks the retained status slice, and the
+	// header needs the number on every frame, so it is counted once per
+	// update rather than once per frame.
 	subAgentsRunning int
 
 	// animClock drives every spinner, in the transcript and the chrome.
@@ -622,6 +634,8 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		frames:              newFrameCache(frameCacheTTL, frameCacheMaxEntries),
 		lspStates:           make(map[string]workspace.LSPClientInfo),
 		mcpStates:           make(map[string]mcp.ClientInfo),
+		childSessions:       make(map[string]childUsage),
+		childSessionEpochs:  make(map[string]uint64),
 		notifyBackend:       notification.NoopBackend{},
 		notifyWindowFocused: true,
 		initialSessionID:    initialSessionID,
@@ -1000,9 +1014,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, cmd)
 			}
 			m.turnOutcome = ""
+			// The Tasks dialog belongs to the session it was opened in, but
+			// a same-session reload (reconnect, refresh) keeps it.
+			m.dialog.CloseDialog(dialog.TasksID)
 		}
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
+		m.resetChildSessions()
 		m.sidebarOffset = 0
 		m.sessionFiles = msg.files
 		// Session switch: the memoized busy state and queued prompts
@@ -1022,6 +1040,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.startLSPs(msg.lspFilePaths()))
 		msgs := msg.messages
 		if cmd := m.setSessionMessages(msgs); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		if cmd := m.refreshChildSessions(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 		if cmd := m.restoreModelFromSession(msgs); cmd != nil {
@@ -1155,6 +1176,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.autoExpandPillsIfReasonable()
 		}
+		m.applyChildSessionEvent(msg)
+	case childSessionUsageMsg:
+		m.applyChildSessionUsage(msg)
+	case stopTaskErrMsg:
+		if item := m.findDispatchItem(msg.runID, msg.childID); item != nil {
+			item.UnmarkDispatchStopping()
+		}
+		m.tasks.bump()
+		cmds = append(cmds, m.syncTasksDialog(), util.ReportError(fmt.Errorf("stop %s: %w", msg.label, msg.err)))
 	case pubsub.Event[message.Message]:
 		// Check if this is a child session message for an agent tool.
 		if m.session == nil {
@@ -1170,6 +1200,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.Type {
 		case pubsub.CreatedEvent:
 			cmds = append(cmds, m.appendSessionMessage(msg.Payload))
+			if messageTouchesTasks(msg.Payload) {
+				m.tasks.bump()
+			}
 			// A new message is a run boundary — a user prompt starting
 			// a turn or the agent replying/dequeueing. Drop the
 			// memoized busy state and re-fetch it and the queue
@@ -1186,6 +1219,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case pubsub.UpdatedEvent:
 			cmds = append(cmds, m.updateSessionMessage(msg.Payload))
+			if messageTouchesTasks(msg.Payload) {
+				m.tasks.bump()
+			}
 		case pubsub.DeletedEvent:
 			m.chat.RemoveMessage(msg.Payload.ID)
 		}
@@ -1778,6 +1814,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// sole place the clock is armed so a tick never sits inside a caller's
 	// tea.Sequence.
 	m.subAgentsRunning = m.runningSubAgents()
+	if cmd := m.syncTasksDialog(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 	if m.state == uiChat {
 		if cmd := m.ensureAnimating(); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -1798,6 +1837,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // ensureAnimating arms the shared clock while a visible transcript item is
 // spinning or a subagent is running, whose spinners live in the chrome.
 func (m *UI) ensureAnimating() tea.Cmd {
+	// A running subagent animates in the transcript and the Tasks dialog
+	// even when the parent session itself is idle, so it keeps the clock
+	// alive past the ghost-spinner freeze.
+	if m.subAgentsRunning > 0 {
+		m.animClock.frozen = false
+	}
 	return m.animClock.ensure(func() bool {
 		return m.subAgentsRunning > 0 || m.chat.hasVisibleAnimation()
 	})
@@ -1811,6 +1856,11 @@ func (m *UI) handleAnimTick(msg animTickMsg) {
 	if !m.animClock.accept(msg) || m.state != uiChat {
 		m.markScrollOnly()
 		return
+	}
+	if m.dialog != nil {
+		if tasks, ok := m.dialog.Dialog(dialog.TasksID).(*dialog.Tasks); ok {
+			tasks.SetNow(time.Now())
+		}
 	}
 	if !m.chat.advanceVisible() && m.subAgentsRunning == 0 {
 		// Nothing moved on screen, so the frame can be reused. It cannot be
@@ -1861,6 +1911,7 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 	replayDispatchReports(items, msgPtrs, func(messageID, toolCallID string) bool {
 		return m.com.Workspace.AgentIsSessionBusy(m.com.Workspace.CreateAgentToolSessionID(messageID, toolCallID))
 	})
+	m.tasks.bump()
 
 	// If the user switches between sessions while the agent is working we
 	// want to make sure the animations are shown. Gate on the agent actually
@@ -1902,16 +1953,34 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 func replayDispatchReports(items []chat.MessageItem, msgs []*message.Message, busy func(messageID, toolCallID string) bool) {
 	latest := agent.LatestDispatches(msgs)
 	forEachToolItem(items, func(item chat.ToolMessageItem) {
-		dispatch, ok := item.(*chat.AgentToolMessageItem)
+		dispatch, ok := item.(chat.DispatchItem)
 		if !ok || dispatch.DispatchLabel() == "" {
 			return
 		}
 		state, ok := latest[dispatch.DispatchLabel()]
-		callID := dispatch.ToolCall().ID
-		if ok && state.CallID == callID && state.Open && busy(dispatch.MessageID(), callID) {
+		matches := ok && state.CallID == dispatch.ToolCall().ID
+		if matches {
+			dispatch.SetRunInfo(state.Model, state.Reasoning)
+		}
+		if matches && state.Open && busy(dispatch.MessageID(), dispatch.ToolCall().ID) {
 			return
 		}
-		dispatch.MarkDispatchReported()
+		var report message.SubAgentReport
+		var at time.Time
+		if matches {
+			report = message.SubAgentReport{
+				Label:     dispatch.DispatchLabel(),
+				RunID:     state.RunID,
+				State:     state.State,
+				Detail:    state.Detail,
+				Model:     state.Model,
+				Reasoning: state.Reasoning,
+			}
+			if state.ReportedAt > 0 {
+				at = time.Unix(state.ReportedAt, 0)
+			}
+		}
+		dispatch.MarkDispatchReportedAt(report, at)
 	})
 }
 
@@ -2074,14 +2143,18 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 		// is the only signal that the subagent finished.
 		if reports := msg.SubAgentReports(); len(reports) > 0 {
 			for _, report := range reports {
-				m.markDispatchReported(report.Label)
+				if cmd := m.markDispatchReported(report, time.Unix(msg.CreatedAt, 0)); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
 			}
 		} else {
 			m.lastUserMessageTime = msg.CreatedAt
 		}
 		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir())
 		m.chat.AppendMessages(items...)
-		m.chat.ScrollToBottom()
+		if m.chat.Follow() {
+			m.chat.ScrollToBottom()
+		}
 	case message.Assistant:
 		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir())
 		m.setMessagePlanFlags(items)
@@ -2110,7 +2183,21 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 				if tr.Name == agent.AgentSendToolName && tr.Metadata != "" {
 					var meta agent.AgentSendResponseMetadata
 					if json.Unmarshal([]byte(tr.Metadata), &meta) == nil && meta.Reopened {
-						m.markDispatchRunning(meta.Label)
+						if cmd := m.markDispatchRunning(meta); cmd != nil {
+							cmds = append(cmds, cmd)
+						}
+					}
+				}
+				// A backgrounded blocking call becomes a dispatched
+				// subagent here, so its child session now has usage.
+				if tr.Metadata != "" {
+					var bg agent.AgentBackgroundMetadata
+					if json.Unmarshal([]byte(tr.Metadata), &bg) == nil && bg.Backgrounded {
+						if dispatch, ok := toolMsgItem.(*chat.AgentToolMessageItem); ok {
+							if cmd := m.fetchChildSession(m.childSessionID(dispatch)); cmd != nil {
+								cmds = append(cmds, cmd)
+							}
+						}
 					}
 				}
 				if m.chat.Follow() {
@@ -2326,6 +2413,7 @@ func (m *UI) handleChildSessionMessage(event pubsub.Event[message.Message]) tea.
 
 	// Update the chat so it updates the index map for animations to work as expected
 	m.chat.UpdateNestedToolIDs(toolCallID)
+	m.tasks.bump()
 
 	if m.chat.Follow() {
 		m.chat.ScrollToBottom()
@@ -2405,6 +2493,14 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		if cmd := m.openDialog(msg.DialogID); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case dialog.ActionFocusTask:
+		if cmd := m.focusTask(msg.Label, msg.RunID); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.ActionStopTask:
+		if cmd := m.stopTask(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 
 	// Command dialog messages.
 	case dialog.ActionToggleYoloMode:
@@ -2478,6 +2574,10 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 		m.dialog.CloseDialog(dialog.CommandsID)
+	case dialog.ActionToggleSubagents:
+		if m.toggleSubAgentsCollapsed() {
+			m.dialog.CloseDialog(dialog.CommandsID)
+		}
 	case dialog.ActionToggleThinking:
 		cmds = append(cmds, m.updateCoderModel(func(model *config.SelectedModel) string {
 			model.Think = !model.Think
@@ -2486,6 +2586,9 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			}
 			return "Thinking mode disabled"
 		}))
+		m.dialog.CloseDialog(dialog.CommandsID)
+	case dialog.ActionCycleReasoningEffort:
+		cmds = append(cmds, m.cycleReasoningEffort())
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionToggleTransparentBackground:
 		// Flip what is on screen, which a host theme may have overridden,
@@ -3042,6 +3145,56 @@ func (m *UI) updateCoderModel(change func(*config.SelectedModel) string) tea.Cmd
 	})
 }
 
+// cycleReasoningEffort advances the coder model's reasoning effort to its
+// next configured level, wrapping around. Models that reason without levels
+// toggle thinking instead. Changes persist globally, like the reasoning
+// effort dialog.
+func (m *UI) cycleReasoningEffort() tea.Cmd {
+	cfg := m.com.Config()
+	if cfg == nil {
+		return util.ReportError(errors.New("configuration not found"))
+	}
+	agentCfg, ok := cfg.Agents[config.AgentCoder]
+	if !ok {
+		return util.ReportError(errors.New("agent configuration not found"))
+	}
+	model := cfg.GetModelByType(agentCfg.Model)
+	if model == nil {
+		return util.ReportError(fmt.Errorf("model %q not found", agentCfg.Model))
+	}
+	if !model.CanReason() {
+		return util.ReportInfo("This model does not support reasoning")
+	}
+
+	sel := cfg.Models[agentCfg.Model]
+	levels := model.ReasoningEffortLevels()
+	if len(levels) == 0 {
+		if model.Reasoning.Thinking != catwalk.ThinkingToggleable {
+			return util.ReportInfo("This model always reasons; thinking cannot be toggled")
+		}
+		return m.updateCoderModel(func(sel *config.SelectedModel) string {
+			sel.Think = !sel.Think
+			if sel.Think {
+				return "Thinking mode enabled"
+			}
+			return "Thinking mode disabled"
+		})
+	}
+
+	current := sel.ReasoningEffort
+	next := nextReasoningEffortLevel(levels, current, model.Reasoning.DefaultEffortLevel)
+	if next == "" {
+		return util.ReportInfo("This model does not support reasoning effort")
+	}
+	if next == current {
+		return util.ReportInfo(fmt.Sprintf("Reasoning effort is already %s", next))
+	}
+	return m.updateCoderModel(func(sel *config.SelectedModel) string {
+		sel.ReasoningEffort = next
+		return "Reasoning effort set to " + next
+	})
+}
+
 // handleSelectModel performs the model selection after any provider
 // pre-checks (such as a silent Hyper OAuth refresh) have completed.
 func (m *UI) handleSelectModel(msg dialog.ActionSelectModel) tea.Cmd {
@@ -3297,9 +3450,22 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				cmds = append(cmds, cmd)
 			}
 			return true
+		case key.Matches(msg, m.keyMap.CycleEffort):
+			if msg.IsRepeat {
+				return true
+			}
+			cmds = append(cmds, m.cycleReasoningEffort())
+			return true
 		case key.Matches(msg, m.keyMap.Sessions):
 			if cmd := m.openSessionsDialog(); cmd != nil {
 				cmds = append(cmds, cmd)
+			}
+			return true
+		case key.Matches(msg, m.keyMap.Tasks):
+			if m.hasSession() {
+				if cmd := m.openTasksDialog(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
 			}
 			return true
 		case key.Matches(msg, m.keyMap.Chat.Details) && m.isCompact:
@@ -3311,6 +3477,9 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				cmds = append(cmds, m.toggleCompactMode())
 				return true
 			}
+		case key.Matches(msg, m.keyMap.Chat.ToggleSubagents):
+			m.toggleSubAgentsCollapsed()
+			return true
 		case key.Matches(msg, m.keyMap.Chat.EndFollow):
 			if m.state == uiChat && m.hasSession() {
 				m.chat.ScrollToBottomAndSelectLast()
@@ -4067,6 +4236,24 @@ func (m *UI) applyTerminalStatus(v *tea.View) {
 	}
 }
 
+// cycleEffortBinding returns the effort binding with help text that matches
+// the active model, and reports whether the model supports it. It reads the
+// memoized model so help rendering never probes the workspace.
+func (m *UI) cycleEffortBinding() (key.Binding, bool) {
+	bind := m.keyMap.CycleEffort
+	model := m.selectedLargeModel()
+	if model == nil || !model.CatwalkCfg.CanReason() {
+		return bind, false
+	}
+	if len(model.CatwalkCfg.ReasoningEffortLevels()) == 0 {
+		if model.CatwalkCfg.Reasoning.Thinking != catwalk.ThinkingToggleable {
+			return bind, false
+		}
+		bind.SetHelp("alt+e", "thinking")
+	}
+	return bind, true
+}
+
 // ShortHelp implements [help.KeyMap].
 func (m *UI) ShortHelp() []key.Binding {
 	var binds []key.Binding
@@ -4119,6 +4306,9 @@ func (m *UI) ShortHelp() []key.Binding {
 			commands,
 			k.Models,
 		)
+		if effort, ok := m.cycleEffortBinding(); ok {
+			binds = append(binds, effort)
+		}
 
 		if m.canToggleSidebar() {
 			binds = append(binds, k.Chat.ToggleSidebar)
@@ -4158,8 +4348,11 @@ func (m *UI) ShortHelp() []key.Binding {
 			commands,
 			k.ShiftTab,
 			k.Models,
-			k.Editor.Newline,
 		)
+		if effort, ok := m.cycleEffortBinding(); ok {
+			binds = append(binds, effort)
+		}
+		binds = append(binds, k.Editor.Newline)
 	}
 
 	binds = append(
@@ -4235,14 +4428,19 @@ func (m *UI) FullHelp() [][]key.Binding {
 			k.ShiftTab,
 			commands,
 			k.Models,
-			k.Sessions,
-			k.ToggleYolo,
 		)
+		if effort, ok := m.cycleEffortBinding(); ok {
+			mainBinds = append(mainBinds, effort)
+		}
+		mainBinds = append(mainBinds, k.Sessions, k.ToggleYolo)
 		if hasSession {
-			mainBinds = append(mainBinds, k.Chat.NewSession, k.Chat.EndFollow)
+			mainBinds = append(mainBinds, k.Tasks, k.Chat.NewSession, k.Chat.EndFollow)
 		}
 		if m.canToggleSidebar() {
 			mainBinds = append(mainBinds, k.Chat.ToggleSidebar)
+		}
+		if m.canToggleSubAgents() {
+			mainBinds = append(mainBinds, k.Chat.ToggleSubagents)
 		}
 
 		binds = append(binds, mainBinds)
@@ -4321,10 +4519,12 @@ func (m *UI) FullHelp() [][]key.Binding {
 					k.ShiftTab,
 					commands,
 					k.Models,
-					k.Sessions,
-					k.ToggleYolo,
 				},
 			)
+			if effort, ok := m.cycleEffortBinding(); ok {
+				binds = append(binds, []key.Binding{effort})
+			}
+			binds = append(binds, []key.Binding{k.Sessions, k.ToggleYolo})
 			editorBinds := []key.Binding{
 				k.Editor.Newline,
 				k.Editor.MentionFile,
@@ -5850,7 +6050,7 @@ func (m *UI) cancelAgent() tea.Cmd {
 			m.bangCancel = nil
 		}
 
-		m.com.Workspace.AgentCancel(m.session.ID)
+		_ = m.com.Workspace.AgentCancel(m.session.ID)
 		// Stop the spinning todo indicator and drop the memoized busy
 		// state the cancel just changed; the pill re-renders now from
 		// last-known state and again when the off-thread refresh (and
@@ -5893,6 +6093,10 @@ func (m *UI) openDialog(id string) tea.Cmd {
 		}
 	case dialog.CommandsID:
 		if cmd := m.openCommandsDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.TasksID:
+		if cmd := m.openTasksDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	case dialog.ReasoningID:
@@ -5982,7 +6186,7 @@ func (m *UI) openCommandsDialog() tea.Cmd {
 	hasTodos := hasSession && hasIncompleteTodos(m.session.Todos)
 	hasQueue := m.promptQueue.Shown() > 0
 
-	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.isTransparent, m.customCommands, m.mcpPrompts)
+	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.runningSubAgents(), m.canToggleSubAgents(), m.isTransparent, m.customCommands, m.mcpPrompts)
 	if err != nil {
 		return util.ReportError(err)
 	}
@@ -6051,6 +6255,54 @@ func (m *UI) openSessionsDialog() tea.Cmd {
 	}
 
 	m.dialog.OpenDialog(dialog)
+	return nil
+}
+
+// openTasksDialog opens the dialog listing the session's subagent tasks.
+func (m *UI) openTasksDialog() tea.Cmd {
+	if m.dialog.ContainsDialog(dialog.TasksID) {
+		m.dialog.BringToFront(dialog.TasksID)
+		return nil
+	}
+	tasksDialog := dialog.NewTasks(m.com)
+	tasksDialog.SetTasks(m.taskSnapshot(), time.Now())
+	m.dialog.OpenDialog(tasksDialog)
+	m.tasks.synced = m.tasks.revision
+	return m.fetchTaskUsage(m.taskUsageIDs(tasksDialog))
+}
+
+// focusTask closes the Tasks dialog and scrolls the transcript to the task's
+// dispatch item, pausing follow so the jump is not yanked back down.
+func (m *UI) focusTask(label, runID string) tea.Cmd {
+	m.dialog.CloseDialog(dialog.TasksID)
+	m.focus = uiFocusMain
+	m.textarea.Blur()
+	m.chat.Focus()
+
+	target, fallback := -1, -1
+	for i := m.chat.Len() - 1; i >= 0; i-- {
+		item, ok := m.chat.MessageItemAt(i).(chat.DispatchItem)
+		if !ok || item.DispatchLabel() != label {
+			continue
+		}
+		if fallback == -1 {
+			fallback = i
+		}
+		status, ok := item.DispatchStatus()
+		if ok && runID != "" && status.RunID == runID {
+			target = i
+			break
+		}
+	}
+	if target == -1 {
+		target = fallback
+	}
+	if target == -1 {
+		return nil
+	}
+	m.chat.SetSelected(target)
+	m.chat.ScrollToIndex(target)
+	m.chat.PauseFollow()
 	return nil
 }
 
@@ -6393,6 +6645,7 @@ func (m *UI) newSession() tea.Cmd {
 	planCmd := m.resetPlanModeState()
 	m.turnOutcome = ""
 	m.session = nil
+	m.resetChildSessions()
 	m.sidebarOffset = 0
 	m.sessionFiles = nil
 	m.sessionFileReads = nil
@@ -6701,6 +6954,8 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
 	sections := lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", lspSection, " ", mcpSection, " ", skillsSection)
 	if len(subAgents) > 0 {
+		// Compact details keeps the single agent line; the full model and
+		// usage block belongs to the right sidebar.
 		sections = lipgloss.JoinHorizontal(lipgloss.Top, m.subAgentsInfo(subAgents, sectionWidth, maxItemsPerSection, false), " ", sections)
 	}
 	sections = lipgloss.NewStyle().MaxWidth(width).MaxHeight(max(0, remainingHeight)).Render(sections)
@@ -6823,33 +7078,146 @@ func renderLogo(t *styles.Styles, compact, hyper bool, width int) string {
 	})
 }
 
-// markDispatchRunning puts the dispatch item for this label back into its
-// working state after its subagent was reopened with a follow-up. A label
-// can be reused, and only its latest dispatch is the one reopened.
-func (m *UI) markDispatchRunning(label string) {
-	if label == "" {
-		return
+// stopTaskErrMsg reports a failed stop request to the update loop, which
+// owns the task index and the open dialog.
+type stopTaskErrMsg struct {
+	label   string
+	runID   string
+	childID string
+	err     error
+}
+
+// stopTask marks the run named by the action as stopping and asks the
+// workspace to cancel it. The stopped report settles the row later; the
+// display deadline covers a request whose report never arrives.
+func (m *UI) stopTask(action dialog.ActionStopTask) tea.Cmd {
+	if action.ChildSessionID == "" || m.com == nil || m.com.Workspace == nil {
+		return nil
+	}
+	item := m.findDispatchItem(action.RunID, action.ChildSessionID)
+	if item == nil || !item.MarkDispatchStopping() {
+		return nil
+	}
+	m.tasks.bump()
+	cmds := make([]tea.Cmd, 0, 2)
+	if cmd := m.syncTasksDialog(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	ws := m.com.Workspace
+	childID := action.ChildSessionID
+	cmds = append(cmds, func() tea.Msg {
+		if err := ws.AgentCancel(childID); err != nil {
+			return stopTaskErrMsg{
+				label:   action.Label,
+				runID:   action.RunID,
+				childID: childID,
+				err:     err,
+			}
+		}
+		return util.InfoMsg{
+			Type: util.InfoTypeInfo,
+			Msg:  fmt.Sprintf("Stopping %s…", action.Label),
+		}
+	})
+	return tea.Batch(cmds...)
+}
+
+// findDispatchItem returns the dispatch item for a run identity. A legacy
+// item without a run ID is matched by child session alone; a label is never
+// enough.
+func (m *UI) findDispatchItem(runID, childID string) chat.DispatchItem {
+	if childID == "" {
+		return nil
 	}
 	for i := m.chat.Len() - 1; i >= 0; i-- {
-		item, ok := m.chat.MessageItemAt(i).(*chat.AgentToolMessageItem)
-		if ok && item.DispatchLabel() == label {
-			item.MarkDispatchRunning()
+		item, ok := m.chat.MessageItemAt(i).(chat.DispatchItem)
+		if !ok {
+			continue
+		}
+		status, ok := item.DispatchStatus()
+		if !ok || m.childSessionID(item) != childID {
+			continue
+		}
+		if runID != "" && status.RunID != runID {
+			continue
+		}
+		return item
+	}
+	return nil
+}
+
+// markDispatchRunning puts the dispatch item for this subagent back into its
+// working state after it was reopened with a follow-up, and records a model
+// switch the follow-up made. A label can be reused, and only its latest
+// dispatch is the one reopened.
+func (m *UI) markDispatchRunning(meta agent.AgentSendResponseMetadata) tea.Cmd {
+	if meta.Label == "" {
+		return nil
+	}
+	var childID string
+	for i := m.chat.Len() - 1; i >= 0; i-- {
+		item, ok := m.chat.MessageItemAt(i).(chat.DispatchItem)
+		if ok && item.DispatchLabel() == meta.Label {
+			item.MarkDispatchRunning(meta.RunID)
+			item.SetRunInfo(meta.RunModel, meta.RunReasoning)
+			childID = m.childSessionID(item)
 			break
 		}
 	}
 	m.animClock.frozen = false
+	m.tasks.bump()
+	return m.fetchChildSession(childID)
 }
 
-// markDispatchReported stops the spinner on the agent_dispatch item that
-// launched the subagent with this label.
-func (m *UI) markDispatchReported(label string) {
-	if label == "" {
-		return
+// markDispatchReported stops the spinner on the dispatch item for this
+// report, matching by run ID first and the latest item with the label
+// second, and records the outcome and run info it names.
+func (m *UI) markDispatchReported(report message.SubAgentReport, at time.Time) tea.Cmd {
+	if report.Label == "" {
+		return nil
 	}
-	for i := range m.chat.Len() {
-		item, ok := m.chat.MessageItemAt(i).(*chat.AgentToolMessageItem)
-		if ok && item.DispatchLabel() == label {
-			item.MarkDispatchReported()
+	var match chat.DispatchItem
+	if report.RunID != "" {
+		// A named run settles only its own item: a report that arrives
+		// after a reopen must not stop the newer run. An item from before
+		// run IDs existed has no ID to compare, so it is the fallback.
+		var legacy chat.DispatchItem
+		for i := m.chat.Len() - 1; i >= 0; i-- {
+			item, ok := m.chat.MessageItemAt(i).(chat.DispatchItem)
+			if !ok || item.DispatchLabel() != report.Label {
+				continue
+			}
+			status, ok := item.DispatchStatus()
+			if !ok {
+				continue
+			}
+			if status.RunID == report.RunID {
+				match = item
+				break
+			}
+			if legacy == nil && status.RunID == "" {
+				legacy = item
+			}
+		}
+		if match == nil {
+			match = legacy
+		}
+		if match == nil {
+			return nil
+		}
+	} else {
+		for i := m.chat.Len() - 1; i >= 0; i-- {
+			item, ok := m.chat.MessageItemAt(i).(chat.DispatchItem)
+			if ok && item.DispatchLabel() == report.Label {
+				match = item
+				break
+			}
+		}
+		if match == nil {
+			return nil
 		}
 	}
+	match.MarkDispatchReportedAt(report, at)
+	m.tasks.bump()
+	return m.fetchChildSession(m.childSessionID(match))
 }

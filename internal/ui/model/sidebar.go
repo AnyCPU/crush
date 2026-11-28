@@ -112,8 +112,16 @@ func (m *UI) updateSidebarScrollState() {
 		"",
 	}
 	subAgents := m.subAgentStatuses()
-	if subAgentSection := m.subAgentsInfo(subAgents, contentWidth, len(subAgents), true); subAgentSection != "" {
-		sections = append(sections, subAgentSection, "")
+	if len(subAgents) > 0 {
+		var subAgentSection string
+		if m.subAgentsCollapsed {
+			subAgentSection = m.subAgentsCollapsedInfo(subAgents, contentWidth)
+		} else {
+			subAgentSection = m.subAgentsInfo(subAgents, contentWidth, len(subAgents), true)
+		}
+		if subAgentSection != "" {
+			sections = append(sections, subAgentSection, "")
+		}
 	}
 	sections = append(sections,
 		filesSection,

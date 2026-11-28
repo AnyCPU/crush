@@ -99,6 +99,26 @@ func TestProtoToMessagePrismModel(t *testing.T) {
 	require.Equal(t, 0.002, *got.PrismDollarSavings)
 }
 
+// TestProtoToMessageFinishReasoning ensures the effort that produced a turn
+// survives the wire, so the client footer can show it.
+func TestProtoToMessageFinishReasoning(t *testing.T) {
+	t.Parallel()
+
+	src := proto.Message{
+		ID:   "m1",
+		Role: proto.Assistant,
+		Parts: []proto.ContentPart{
+			proto.Finish{Reason: proto.FinishReasonEndTurn, Time: 10, Reasoning: "low"},
+		},
+	}
+
+	got := protoToMessage(src)
+	require.Len(t, got.Parts, 1)
+	finish, ok := got.Parts[0].(message.Finish)
+	require.True(t, ok, "expected message.Finish, got %T", got.Parts[0])
+	require.Equal(t, "low", finish.Reasoning)
+}
+
 func protoPtrFloat(v float64) *float64 { return &v }
 
 // TestClientWorkspace_PermissionGrantMapping verifies that
@@ -1590,4 +1610,80 @@ func TestClientWorkspace_GitBranchServerError(t *testing.T) {
 	t.Cleanup(ws.Shutdown)
 	_, err = ws.GitBranch(t.Context())
 	require.Error(t, err)
+}
+
+// A subagent report keeps its run, state, and detail when it crosses back
+// from the server.
+func TestProtoToMessageSubAgentReport(t *testing.T) {
+	t.Parallel()
+
+	src := proto.Message{
+		ID:   "m1",
+		Role: proto.User,
+		Parts: []proto.ContentPart{proto.SubAgentReport{
+			Label:     "audit",
+			Output:    "done",
+			Failed:    true,
+			RunID:     "child#2",
+			State:     message.SubAgentReportInterrupted,
+			Detail:    "Crush exited",
+			Model:     "mock/reasoner",
+			Reasoning: "high",
+		}},
+	}
+
+	got := protoToMessage(src)
+	require.Equal(t, []message.ContentPart{message.SubAgentReport{
+		Label:     "audit",
+		Output:    "done",
+		Failed:    true,
+		RunID:     "child#2",
+		State:     message.SubAgentReportInterrupted,
+		Detail:    "Crush exited",
+		Model:     "mock/reasoner",
+		Reasoning: "high",
+	}}, got.Parts)
+}
+
+// AgentCancel reaches the cancel endpoint for the session it was given.
+func TestClientWorkspace_AgentCancel(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/v1/workspaces/ws-1/agent/sessions/child-1/cancel", r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	c, err := client.NewClient(t.TempDir(), "tcp", u.Host)
+	require.NoError(t, err)
+
+	ws := NewClientWorkspace(c, proto.Workspace{ID: "ws-1"})
+	t.Cleanup(ws.Shutdown)
+
+	require.NoError(t, ws.AgentCancel("child-1"))
+}
+
+// A failed cancel is reported, not swallowed: the Tasks dialog clears its
+// optimistic stopping state on it.
+func TestClientWorkspace_AgentCancelServerError(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	c, err := client.NewClient(t.TempDir(), "tcp", u.Host)
+	require.NoError(t, err)
+
+	ws := NewClientWorkspace(c, proto.Workspace{ID: "ws-1"})
+	t.Cleanup(ws.Shutdown)
+
+	require.Error(t, ws.AgentCancel("child-1"))
 }

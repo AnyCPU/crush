@@ -607,6 +607,12 @@ func (m *Chat) ScrollBy(lines int) {
 	m.showScrollbar()
 }
 
+// PauseFollow turns off follow mode so a scroll target stays put as new
+// content arrives.
+func (m *Chat) PauseFollow() {
+	m.follow = false
+}
+
 // ScrollToSelected scrolls the chat view to the selected item.
 func (m *Chat) ScrollToSelected() {
 	m.list.ScrollToSelected()

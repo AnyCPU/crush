@@ -370,6 +370,26 @@ func TestMessageToProtoPrismModel(t *testing.T) {
 	require.Equal(t, 0.002, *got.PrismDollarSavings)
 }
 
+// TestMessageToProtoFinishReasoning ensures the effort that produced a turn
+// survives the wire, so the client footer can show it.
+func TestMessageToProtoFinishReasoning(t *testing.T) {
+	t.Parallel()
+
+	src := message.Message{
+		ID:   "m1",
+		Role: message.Assistant,
+		Parts: []message.ContentPart{
+			message.Finish{Reason: message.FinishReasonEndTurn, Time: 10, Reasoning: "low"},
+		},
+	}
+
+	got := messageToProto(src)
+	require.Len(t, got.Parts, 1)
+	finish, ok := got.Parts[0].(proto.Finish)
+	require.True(t, ok, "expected proto.Finish, got %T", got.Parts[0])
+	require.Equal(t, "low", finish.Reasoning)
+}
+
 func ptrFloat(v float64) *float64 { return &v }
 
 func TestToolProgressToProto_RoundTrip(t *testing.T) {
@@ -393,4 +413,36 @@ func TestToolProgressToProto_RoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal(env.Payload, &decoded))
 	require.Equal(t, pubsub.UpdatedEvent, decoded.Type)
 	require.Equal(t, proto.ToolProgress(src.Payload), decoded.Payload)
+}
+
+// A subagent report keeps its run, state, and detail across the wire.
+func TestMessageToProtoSubAgentReport(t *testing.T) {
+	t.Parallel()
+
+	src := message.Message{
+		ID:   "m1",
+		Role: message.User,
+		Parts: []message.ContentPart{message.SubAgentReport{
+			Label:     "audit",
+			Output:    "done",
+			Failed:    true,
+			RunID:     "child#2",
+			State:     message.SubAgentReportStopped,
+			Detail:    "stop reason",
+			Model:     "mock/reasoner",
+			Reasoning: "high",
+		}},
+	}
+
+	got := messageToProto(src)
+	require.Equal(t, []proto.ContentPart{proto.SubAgentReport{
+		Label:     "audit",
+		Output:    "done",
+		Failed:    true,
+		RunID:     "child#2",
+		State:     message.SubAgentReportStopped,
+		Detail:    "stop reason",
+		Model:     "mock/reasoner",
+		Reasoning: "high",
+	}}, got.Parts)
 }

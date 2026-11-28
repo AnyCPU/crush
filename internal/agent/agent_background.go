@@ -23,8 +23,13 @@ const subAgentBackgroundAfter = 60 * time.Second
 type AgentBackgroundMetadata struct {
 	Label        string `json:"label"`
 	Backgrounded bool   `json:"backgrounded"`
-	Access       string `json:"access,omitempty"`
-	Task         string `json:"task,omitempty"`
+	// RunID names the run that was moved to the background.
+	RunID  string `json:"run_id,omitempty"`
+	Access string `json:"access,omitempty"`
+	Task   string `json:"task,omitempty"`
+	// RunModel and RunReasoning mirror the dispatch metadata, for display.
+	RunModel     string `json:"run_model,omitempty"`
+	RunReasoning string `json:"run_reasoning,omitempty"`
 }
 
 // backgroundLabel labels an auto-backgrounded subagent after its tool call.
@@ -74,10 +79,11 @@ func (c *coordinator) runSubAgentMaybeBackground(
 	c.dispatchMu.Lock()
 	c.dispatched.Set(key, entry)
 	runCtx, gen, _ := entry.claim()
+	runID := entry.runIDFor(gen)
 	done := entry.runInline(gen)
 	c.dispatchMu.Unlock()
 
-	c.runDispatched(runCtx, entry, gen, func(ctx context.Context) (fantasy.ToolResponse, error) {
+	c.runDispatched(runCtx, entry, gen, runID, func(ctx context.Context) (fantasy.ToolResponse, error) {
 		return c.runSubAgent(ctx, params)
 	})
 
@@ -101,7 +107,7 @@ func (c *coordinator) runSubAgentMaybeBackground(
 		if !entry.detach(gen) {
 			return takeInline()
 		}
-		return backgroundNotice(label, access, params.Prompt, c.backgroundAfter), nil
+		return backgroundNotice(label, access, params.Prompt, c.backgroundAfter, params.Agent, runID), nil
 	case <-ctx.Done():
 		// Cancelled before the handoff: stop it and surface the
 		// cancellation, as a blocking call would; no report is written.
@@ -114,7 +120,8 @@ func (c *coordinator) runSubAgentMaybeBackground(
 
 // backgroundNotice is what the model gets when a subagent is moved to the
 // background. It names the label so the model can follow up on it.
-func backgroundNotice(label, access, prompt string, after time.Duration) fantasy.ToolResponse {
+func backgroundNotice(label, access, prompt string, after time.Duration, agent SessionAgent, runID string) fantasy.ToolResponse {
+	runModel, runReasoning := runInfoFor(agent)
 	notice := fmt.Sprintf(
 		"Still working after %s, so this subagent moved to the background as %q. "+
 			"Its report arrives under that label when it finishes and wakes you, so carry on "+
@@ -127,8 +134,11 @@ func backgroundNotice(label, access, prompt string, after time.Duration) fantasy
 		AgentBackgroundMetadata{
 			Label:        label,
 			Backgrounded: true,
+			RunID:        runID,
 			Access:       access,
 			Task:         prompt,
+			RunModel:     runModel,
+			RunReasoning: runReasoning,
 		},
 	)
 }

@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,24 +60,33 @@ type AgentDispatchParams struct {
 type AgentSendResponseMetadata struct {
 	Label    string `json:"label"`
 	Reopened bool   `json:"reopened,omitempty"`
+	// RunID names the run the message started, so a late report from an
+	// earlier run cannot settle it.
+	RunID string `json:"run_id,omitempty"`
 	// Set when the message moved the subagent to another model, so a
 	// restart resumes it there.
-	Model     string `json:"model,omitempty"`
-	Provider  string `json:"provider,omitempty"`
-	Reasoning string `json:"reasoning,omitempty"`
-	RunModel  string `json:"run_model,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	Reasoning    string `json:"reasoning,omitempty"`
+	RunModel     string `json:"run_model,omitempty"`
+	RunReasoning string `json:"run_reasoning,omitempty"`
 }
 
 // AgentDispatchResponseMetadata records a started dispatch's override as the
 // call asked for it, with the provider resolved, so a resume after restart
 // runs on the same provider whatever the session's model is by then.
 type AgentDispatchResponseMetadata struct {
-	Label     string `json:"label"`
+	Label string `json:"label"`
+	// RunID names the run that started, so a report can be matched to it.
+	RunID     string `json:"run_id,omitempty"`
 	Model     string `json:"model,omitempty"`
 	Provider  string `json:"provider,omitempty"`
 	Reasoning string `json:"reasoning,omitempty"`
 	// RunModel is provider/model for display; rehydration ignores it.
 	RunModel string `json:"run_model,omitempty"`
+	// RunReasoning is the effort in effect for display; rehydration
+	// ignores it.
+	RunReasoning string `json:"run_reasoning,omitempty"`
 }
 
 type AgentSendParams struct {
@@ -139,6 +149,36 @@ func (s dispatchState) reported() SubagentState {
 		return SubagentStopped
 	}
 	return SubagentFinished
+}
+
+// SubagentStateForReport maps a persisted report outcome to the state
+// agent_status and the UI show. It is the one place that mapping lives.
+func SubagentStateForReport(state message.SubAgentReportState) SubagentState {
+	switch state {
+	case message.SubAgentReportFailed:
+		return SubagentFailed
+	case message.SubAgentReportStopped:
+		return SubagentStopped
+	case message.SubAgentReportInterrupted:
+		return SubagentInterrupted
+	}
+	return SubagentFinished
+}
+
+// DispatchTiming describes a subagent's run in words: how long it has been
+// working, or how long ago it finished. It returns empty when there is no
+// useful time to show.
+func DispatchTiming(state SubagentState, started, ended, now time.Time) string {
+	switch {
+	case state == SubagentRunning || state == SubagentStopping:
+		if started.IsZero() {
+			return ""
+		}
+		return "for " + formatElapsed(now.Sub(started))
+	case !ended.IsZero():
+		return formatElapsed(now.Sub(ended)) + " ago"
+	}
+	return ""
 }
 
 // dispatchedAgent tracks one detached subagent across all of its runs: the
@@ -215,6 +255,13 @@ func (d *dispatchedAgent) claim() (context.Context, uint64, bool) {
 	d.inline = false
 	d.outcome = runOutcome{}
 	return ctx, d.gen, true
+}
+
+// runIDFor names one run of a subagent. Combining the child session with
+// the generation lets a report be matched to the run that produced it even
+// when the same label is reused or reopened.
+func (d *dispatchedAgent) runIDFor(gen uint64) string {
+	return d.SessionID + "#" + strconv.FormatUint(gen, 10)
 }
 
 // settle records how run gen ended. It returns the stop reason if the run
@@ -447,10 +494,11 @@ func (c *coordinator) agentDispatchTool(ctx context.Context, parentAgentID strin
 				agent,
 			)
 			runCtx, gen, _ := entry.claim()
+			runID := entry.runIDFor(gen)
 			c.dispatched.Set(key, entry)
 			c.dispatchMu.Unlock()
 
-			c.runDispatched(runCtx, entry, gen, func(ctx context.Context) (fantasy.ToolResponse, error) {
+			c.runDispatched(runCtx, entry, gen, runID, func(ctx context.Context) (fantasy.ToolResponse, error) {
 				return c.runSubAgent(ctx, subAgentParams{
 					Agent:          agent,
 					SessionID:      parentSessionID,
@@ -462,9 +510,12 @@ func (c *coordinator) agentDispatchTool(ctx context.Context, parentAgentID strin
 				})
 			})
 
+			runModel, runReasoning := runInfoFor(agent)
 			meta := AgentDispatchResponseMetadata{
-				Label:    label,
-				RunModel: modelDisplayName(agent.Model()),
+				Label:        label,
+				RunID:        runID,
+				RunModel:     runModel,
+				RunReasoning: runReasoning,
 			}
 			if hasOverride {
 				meta.Model, meta.Provider, meta.Reasoning = overrideRecord(params, sel)
@@ -479,7 +530,7 @@ func (c *coordinator) agentDispatchTool(ctx context.Context, parentAgentID strin
 
 // runDispatched runs one generation of a subagent in the background, then
 // settles the entry and reports the outcome to the parent.
-func (c *coordinator) runDispatched(ctx context.Context, entry *dispatchedAgent, gen uint64, run func(context.Context) (fantasy.ToolResponse, error)) {
+func (c *coordinator) runDispatched(ctx context.Context, entry *dispatchedAgent, gen uint64, runID string, run func(context.Context) (fantasy.ToolResponse, error)) {
 	// Tracked from here, not from when the session starts, so the busy
 	// check never sees a claimed run as idle.
 	untrack := c.trackSubSession(entry.SessionID)
@@ -498,16 +549,22 @@ func (c *coordinator) runDispatched(ctx context.Context, entry *dispatchedAgent,
 
 		switch stopReason {
 		case "":
-			c.reportDispatchResult(entry, resp, err)
+			c.reportDispatchResult(entry, runID, resp, err)
 		case stopForShutdown:
 		default:
 			// A stopped subagent has nothing to report and its parent
 			// already knows it was stopped, so record the outcome
 			// without starting a turn over it.
+			runModel, runReasoning := entry.runInfo()
 			c.recordDispatchReport(entry.ParentSessionID, message.SubAgentReport{
-				Label:  entry.Label,
-				Output: "Stopped: " + stopReason + ".",
-				Failed: true,
+				Label:     entry.Label,
+				Output:    "Stopped: " + stopReason + ".",
+				Failed:    true,
+				RunID:     runID,
+				State:     message.SubAgentReportStopped,
+				Detail:    stopReason,
+				Model:     runModel,
+				Reasoning: runReasoning,
 			})
 		}
 	}()
@@ -526,6 +583,23 @@ func (d *dispatchedAgent) setRunner(agent SessionAgent) {
 	d.agent = agent
 }
 
+// runInfoFor names the model and effective reasoning effort an agent is
+// running with. A nil agent, as some tests register, has neither.
+func runInfoFor(agent SessionAgent) (model, reasoning string) {
+	if agent == nil {
+		return "", ""
+	}
+	m := agent.Model()
+	if m.ModelCfg.Provider == "" || m.ModelCfg.Model == "" {
+		return "", ""
+	}
+	return modelDisplayName(m), effectiveReasoningEffort(m)
+}
+
+func (d *dispatchedAgent) runInfo() (model, reasoning string) {
+	return runInfoFor(d.runner())
+}
+
 // reopen runs another turn on a finished subagent's existing session, so it
 // answers with its whole task still in context. This is what makes a
 // subagent answerable rather than a one-shot: the session is real and its
@@ -534,9 +608,9 @@ func (d *dispatchedAgent) setRunner(agent SessionAgent) {
 // A non-nil agent replaces the subagent's runner, and only when the claim
 // succeeds, so a refused reopen leaves the subagent as it was.
 //
-// Returns false if the subagent is not idle, meaning somebody else claimed
-// it first or it is still working.
-func (c *coordinator) reopen(entry *dispatchedAgent, prompt string, agent SessionAgent) bool {
+// Returns the new run's ID and false if the subagent is not idle, meaning
+// somebody else claimed it first or it is still working.
+func (c *coordinator) reopen(entry *dispatchedAgent, prompt string, agent SessionAgent) (string, bool) {
 	// Claiming and registering are one step under dispatchMu: two concurrent
 	// follow-ups resolve to one reopen, and an entry pruned meanwhile is put
 	// back rather than left running outside the registry.
@@ -552,7 +626,7 @@ func (c *coordinator) reopen(entry *dispatchedAgent, prompt string, agent Sessio
 	agentCall, err := c.subAgentCall(agent, entry.SessionID, prompt)
 	if err != nil {
 		c.dispatchMu.Unlock()
-		return false
+		return "", false
 	}
 	runCtx, gen, ok := entry.claim()
 	if ok {
@@ -563,17 +637,18 @@ func (c *coordinator) reopen(entry *dispatchedAgent, prompt string, agent Sessio
 	}
 	c.dispatchMu.Unlock()
 	if !ok {
-		return false
+		return "", false
 	}
+	runID := entry.runIDFor(gen)
 
-	c.runDispatched(runCtx, entry, gen, func(ctx context.Context) (fantasy.ToolResponse, error) {
+	c.runDispatched(runCtx, entry, gen, runID, func(ctx context.Context) (fantasy.ToolResponse, error) {
 		result, err := agent.Run(ctx, agentCall)
 		if err != nil {
 			return fantasy.NewTextErrorResponse(fmt.Sprintf("Subagent failed: %s", err)), nil
 		}
 		return subAgentResponse(result), nil
 	})
-	return true
+	return runID, true
 }
 
 // rollUpDispatchCost adds what a subagent spent since the last roll-up to
@@ -604,7 +679,7 @@ func (c *coordinator) rollUpDispatchCost(ctx context.Context, entry *dispatchedA
 // it folds into a turn in progress or starts one. A busy parent queues it,
 // and it reaches the transcript when the model reads it; if waking the parent
 // fails before then, it is recorded anyway so it is never lost.
-func (c *coordinator) reportDispatchResult(entry *dispatchedAgent, resp fantasy.ToolResponse, err error) {
+func (c *coordinator) reportDispatchResult(entry *dispatchedAgent, runID string, resp fantasy.ToolResponse, err error) {
 	var (
 		body   string
 		failed bool
@@ -618,11 +693,19 @@ func (c *coordinator) reportDispatchResult(entry *dispatchedAgent, resp fantasy.
 		body, failed = resp.Content, resp.IsError
 	}
 
+	state := message.SubAgentReportFinished
+	if failed {
+		state = message.SubAgentReportFailed
+	}
+	runModel, runReasoning := entry.runInfo()
 	report := message.SubAgentReport{
-		Label:  entry.Label,
-		Output: body,
-		Failed: failed,
-		Model:  modelDisplayName(entry.runner().Model()),
+		Label:     entry.Label,
+		Output:    body,
+		Failed:    failed,
+		RunID:     runID,
+		State:     state,
+		Model:     runModel,
+		Reasoning: runReasoning,
 	}
 	ctx := context.Background()
 	if _, err := c.runReport(ctx, entry.ParentSessionID, report); err != nil {
@@ -743,11 +826,11 @@ func (c *coordinator) agentSendTool(parentModel func() Model) fantasy.AgentTool 
 					}
 					entry.awaitSettled(10 * time.Second)
 				}
-				if c.reopen(entry, params.Message, nil) {
+				if runID, ok := c.reopen(entry, params.Message, nil); ok {
 					return fantasy.WithResponseMetadata(fantasy.NewTextResponse(fmt.Sprintf(
 						"Delivered to %q, which had finished. It will answer in a new report.",
 						label,
-					)+reportArrivesOnItsOwn), AgentSendResponseMetadata{Label: label, Reopened: true}), nil
+					)+reportArrivesOnItsOwn), AgentSendResponseMetadata{Label: label, Reopened: true, RunID: runID}), nil
 				}
 			}
 			if ctx.Err() != nil {

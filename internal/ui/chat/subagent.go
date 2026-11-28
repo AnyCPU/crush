@@ -8,6 +8,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
@@ -31,6 +32,7 @@ type SubAgentReportItem struct {
 	id              string
 	label           string
 	model           string
+	reasoning       string
 	output          string
 	failed          bool
 	expandedContent bool
@@ -40,18 +42,19 @@ type SubAgentReportItem struct {
 var _ MessageItem = (*SubAgentReportItem)(nil)
 
 // NewSubAgentReportItem creates a [SubAgentReportItem].
-func NewSubAgentReportItem(sty *styles.Styles, label, model, output string, failed bool) MessageItem {
+func NewSubAgentReportItem(sty *styles.Styles, report message.SubAgentReport) MessageItem {
 	v := list.NewVersioned()
 	return &SubAgentReportItem{
 		Versioned:                v,
 		highlightableMessageItem: defaultHighlighter(sty, v),
 		cachedMessageItem:        &cachedMessageItem{},
 		focusableMessageItem:     newFocusableMessageItem(v),
-		id:                       fmt.Sprintf("subagent-%d-%s", subAgentSeq.Add(1), label),
-		label:                    label,
-		model:                    model,
-		output:                   output,
-		failed:                   failed,
+		id:                       fmt.Sprintf("subagent-%d-%s", subAgentSeq.Add(1), report.Label),
+		label:                    report.Label,
+		model:                    report.Model,
+		reasoning:                report.Reasoning,
+		output:                   report.Output,
+		failed:                   report.Failed,
 		sty:                      sty,
 	}
 }
@@ -103,7 +106,13 @@ func (s *SubAgentReportItem) RawRender(width int) string {
 	if s.failed {
 		status = ToolStatusError
 	}
-	header := subagentHeader(s.sty, status, "Subagent Report", s.label, s.model, cappedWidth, nil)
+	header := subagentHeader(s.sty, subagentHeaderInfo{
+		Status:    status,
+		Name:      "Subagent Report",
+		Label:     s.label,
+		Model:     s.model,
+		Reasoning: s.reasoning,
+	}, cappedWidth, nil)
 
 	bodyWidth := cappedWidth - toolBodyLeftPaddingTotal
 	// Already padded to sit under the header text.

@@ -317,9 +317,12 @@ func (m *UI) applyPromptQueue(msg promptQueueMsg) []tea.Cmd {
 	countChanged := len(prevItems) != m.promptQueue.Shown()
 	// A report waits in the queue until the model reads it, but its
 	// subagent is already done.
+	var cmds []tea.Cmd
 	for _, prompt := range msg.prompts {
 		if report, ok := message.ParseSubAgentReportPrompt(prompt); ok {
-			m.markDispatchReported(report.Label)
+			if cmd := m.markDispatchReported(report, time.Now()); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 	}
 	if countChanged {
@@ -327,7 +330,7 @@ func (m *UI) applyPromptQueue(msg promptQueueMsg) []tea.Cmd {
 	} else if itemsChanged {
 		m.renderPills()
 	}
-	return nil
+	return cmds
 }
 
 // staleWorkspaceRefreshCmds is the TTL backstop, called at the tail of

@@ -726,9 +726,55 @@ func TestAgentSendMovesSubagentToAnotherModel(t *testing.T) {
 	require.Equal(t, "other", record.Provider)
 }
 
+// Effort is only meaningful for models with levels: a plain model and a
+// toggle-only thinker both report none, while a level-based model reports
+// the selected effort.
+func TestRunInfoForReportsEffortOnlyWithLevels(t *testing.T) {
+	t.Parallel()
+	c, _ := newOverrideTestCoordinator(t)
+
+	tests := []struct {
+		model    string
+		effort   string
+		wantName string
+		want     string
+	}{
+		{model: "mock-model", wantName: "mock/mock-model"},
+		{model: "mock-thinker", wantName: "mock/mock-thinker"},
+		{model: "mock-reasoner", effort: "high", wantName: "mock/mock-reasoner", want: "high"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.model, func(t *testing.T) {
+			t.Parallel()
+			cat, refusal := c.availableModel(config.SelectedModel{Provider: "mock", Model: tt.model})
+			require.Empty(t, refusal)
+			name, effort := runInfoFor(&mockSessionAgent{model: Model{
+				CatwalkCfg: cat,
+				ModelCfg: config.SelectedModel{
+					Provider:        "mock",
+					Model:           tt.model,
+					ReasoningEffort: tt.effort,
+				},
+			}})
+			require.Equal(t, tt.wantName, name)
+			require.Equal(t, tt.want, effort)
+		})
+	}
+}
+
 func mustJSON(t *testing.T, v any) string {
 	t.Helper()
 	b, err := json.Marshal(v)
 	require.NoError(t, err)
 	return string(b)
+}
+
+func TestRunInfoForRequiresProviderAndModel(t *testing.T) {
+	t.Parallel()
+
+	model, reasoning := runInfoFor(&mockSessionAgent{model: Model{
+		ModelCfg: config.SelectedModel{Model: "model-only"},
+	}})
+	require.Empty(t, model)
+	require.Empty(t, reasoning)
 }

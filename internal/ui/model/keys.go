@@ -38,35 +38,36 @@ type KeyMap struct {
 	}
 
 	Chat struct {
-		NewSession     key.Binding
-		AddAttachment  key.Binding
-		Cancel         key.Binding
-		Tab            key.Binding
-		Details        key.Binding
-		TogglePills    key.Binding
-		ToggleSidebar  key.Binding
-		PillLeft       key.Binding
-		PillRight      key.Binding
-		Down           key.Binding
-		Up             key.Binding
-		UpDown         key.Binding
-		DownOneItem    key.Binding
-		UpOneItem      key.Binding
-		UpDownOneItem  key.Binding
-		PageDown       key.Binding
-		PageUp         key.Binding
-		HalfPageDown   key.Binding
-		HalfPageUp     key.Binding
-		Home           key.Binding
-		End            key.Binding
-		EndFollow      key.Binding
-		Copy           key.Binding
-		ClearHighlight key.Binding
-		Expand         key.Binding
-		ScrollLeft     key.Binding
-		ScrollRight    key.Binding
-		FocusSidebar   key.Binding
-		FocusChat      key.Binding
+		NewSession      key.Binding
+		AddAttachment   key.Binding
+		Cancel          key.Binding
+		Tab             key.Binding
+		Details         key.Binding
+		TogglePills     key.Binding
+		ToggleSidebar   key.Binding
+		ToggleSubagents key.Binding
+		PillLeft        key.Binding
+		PillRight       key.Binding
+		Down            key.Binding
+		Up              key.Binding
+		UpDown          key.Binding
+		DownOneItem     key.Binding
+		UpOneItem       key.Binding
+		UpDownOneItem   key.Binding
+		PageDown        key.Binding
+		PageUp          key.Binding
+		HalfPageDown    key.Binding
+		HalfPageUp      key.Binding
+		Home            key.Binding
+		End             key.Binding
+		EndFollow       key.Binding
+		Copy            key.Binding
+		ClearHighlight  key.Binding
+		Expand          key.Binding
+		ScrollLeft      key.Binding
+		ScrollRight     key.Binding
+		FocusSidebar    key.Binding
+		FocusChat       key.Binding
 	}
 
 	Initialize struct {
@@ -77,15 +78,17 @@ type KeyMap struct {
 	}
 
 	// Global key maps
-	Quit       key.Binding
-	Help       key.Binding
-	Commands   key.Binding
-	Models     key.Binding
-	Suspend    key.Binding
-	Sessions   key.Binding
-	Tab        key.Binding
-	ToggleYolo key.Binding
-	ShiftTab   key.Binding
+	Quit        key.Binding
+	Help        key.Binding
+	Commands    key.Binding
+	Models      key.Binding
+	CycleEffort key.Binding
+	Suspend     key.Binding
+	Sessions    key.Binding
+	Tasks       key.Binding
+	Tab         key.Binding
+	ToggleYolo  key.Binding
+	ShiftTab    key.Binding
 }
 
 func DefaultKeyMap() KeyMap {
@@ -106,6 +109,10 @@ func DefaultKeyMap() KeyMap {
 			key.WithKeys("ctrl+m", "ctrl+l"),
 			key.WithHelp("ctrl+l", "models"),
 		),
+		CycleEffort: key.NewBinding(
+			key.WithKeys("alt+e"),
+			key.WithHelp("alt+e", "effort"),
+		),
 		Suspend: key.NewBinding(
 			key.WithKeys("ctrl+z"),
 			key.WithHelp("ctrl+z", "suspend"),
@@ -113,6 +120,10 @@ func DefaultKeyMap() KeyMap {
 		Sessions: key.NewBinding(
 			key.WithKeys("ctrl+s"),
 			key.WithHelp("ctrl+s", "sessions"),
+		),
+		Tasks: key.NewBinding(
+			key.WithKeys("alt+t"),
+			key.WithHelp("alt+t", "tasks"),
 		),
 		Tab: key.NewBinding(
 			key.WithKeys("tab"),
@@ -221,6 +232,10 @@ func DefaultKeyMap() KeyMap {
 	km.Chat.ToggleSidebar = key.NewBinding(
 		key.WithKeys("ctrl+b"),
 		key.WithHelp("ctrl+b", "toggle sidebar"),
+	)
+	km.Chat.ToggleSubagents = key.NewBinding(
+		key.WithKeys("alt+shift+t"),
+		key.WithHelp("alt+shift+t", "toggle subagents"),
 	)
 	km.Chat.PillLeft = key.NewBinding(
 		key.WithKeys("left"),

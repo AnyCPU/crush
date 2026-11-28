@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"charm.land/fantasy"
 
 	"github.com/charmbracelet/crush/internal/agent/tools"
+	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
 )
 
@@ -42,10 +44,35 @@ type dispatchRecord struct {
 	Model     string
 	Provider  string
 	Reasoning string
+	// RunModel and RunReasoning are the latest model and effective effort
+	// in effect, for display. They survive a restart, unlike the runner.
+	RunModel     string
+	RunReasoning string
+	// RunID names the latest run the transcript knows about. Empty on old
+	// transcripts, where a report is matched by label alone.
+	RunID string
 	// Open is true while the latest dispatch or follow-up has no report.
-	Open       bool
+	Open bool
+	// State, Detail, and ReportedAt describe the latest report, for
+	// display and replay.
+	State      message.SubAgentReportState
+	Detail     string
+	ReportedAt int64
 	LastReport *message.SubAgentReport
 	prev       *dispatchRecord
+}
+
+// runInfo names the latest model and effective effort the transcript knows
+// for this dispatch. Run metadata wins; a report is the fallback when an old
+// transcript has none, whether or not the dispatch is open.
+func (r *dispatchRecord) runInfo() (model, reasoning string) {
+	if r.RunModel != "" || r.RunReasoning != "" {
+		return r.RunModel, r.RunReasoning
+	}
+	if r.LastReport != nil {
+		return r.LastReport.Model, r.LastReport.Reasoning
+	}
+	return "", ""
 }
 
 // dispatchRecords indexes a transcript's dispatches by label, keeping the
@@ -144,6 +171,11 @@ func dispatchHistory(msgs []message.Message) dispatchRecords {
 					record.Model = meta.Model
 					record.Provider = meta.Provider
 					record.Reasoning = meta.Reasoning
+					record.RunModel = meta.RunModel
+					record.RunReasoning = meta.RunReasoning
+					if meta.RunID != "" {
+						record.RunID = meta.RunID
+					}
 				}
 				if name := strings.TrimSpace(meta.Label); name != "" && name != record.Label {
 					records.unlink(record)
@@ -156,8 +188,15 @@ func dispatchHistory(msgs []message.Message) dispatchRecords {
 				}
 				if record, ok := records.byLabel[meta.Label]; ok {
 					record.Open = true
+					record.State, record.Detail, record.ReportedAt = "", "", 0
+					if meta.RunID != "" {
+						record.RunID = meta.RunID
+					}
 					if meta.Model != "" || meta.Reasoning != "" {
 						record.Model, record.Provider, record.Reasoning = meta.Model, meta.Provider, meta.Reasoning
+					}
+					if meta.RunModel != "" || meta.RunReasoning != "" {
+						record.RunModel, record.RunReasoning = meta.RunModel, meta.RunReasoning
 					}
 				}
 			case AgentToolName, tools.AgenticFetchToolName:
@@ -174,19 +213,35 @@ func dispatchHistory(msgs []message.Message) dispatchRecords {
 					continue
 				}
 				records.link(&dispatchRecord{
-					Access:    accessOrRead(meta.Access),
-					Task:      meta.Task,
-					MessageID: bgCallMsg[result.ToolCallID],
-					CallID:    result.ToolCallID,
-					Tool:      result.Name,
-					Open:      true,
+					Access:       accessOrRead(meta.Access),
+					Task:         meta.Task,
+					MessageID:    bgCallMsg[result.ToolCallID],
+					CallID:       result.ToolCallID,
+					Tool:         result.Name,
+					RunID:        meta.RunID,
+					RunModel:     meta.RunModel,
+					RunReasoning: meta.RunReasoning,
+					Open:         true,
 				}, label)
 			}
 		}
 		for _, report := range msg.SubAgentReports() {
-			if record, ok := records.byLabel[report.Label]; ok {
-				record.Open = false
-				record.LastReport = &report
+			record, ok := records.byLabel[report.Label]
+			if !ok {
+				continue
+			}
+			// A report from an earlier run can land after a newer dispatch
+			// or reopen; it must not settle that run.
+			if report.RunID != "" && record.RunID != "" && report.RunID != record.RunID {
+				continue
+			}
+			record.Open = false
+			record.LastReport = &report
+			record.State = report.ReportState()
+			record.Detail = report.Detail
+			record.ReportedAt = msg.CreatedAt
+			if report.RunID != "" {
+				record.RunID = report.RunID
 			}
 		}
 	}
@@ -219,10 +274,16 @@ func (c *coordinator) reconcileDispatches(ctx context.Context, agent SessionAgen
 		if _, live := c.dispatched.Get(dispatchKey(sessionID, label)); live {
 			continue
 		}
+		runModel, runReasoning := record.runInfo()
 		c.recordDispatchReport(sessionID, message.SubAgentReport{
-			Label:  label,
-			Output: "Interrupted: Crush exited while this subagent was running. Its session is kept; agent_send resumes it with its work in context.",
-			Failed: true,
+			Label:     label,
+			Output:    "Interrupted: Crush exited while this subagent was running. Its session is kept; agent_send resumes it with its work in context.",
+			Failed:    true,
+			RunID:     record.RunID,
+			State:     message.SubAgentReportInterrupted,
+			Detail:    "Crush exited",
+			Model:     runModel,
+			Reasoning: runReasoning,
 		})
 	}
 }
@@ -252,7 +313,7 @@ func (c *coordinator) agentStatusTool() fantasy.AgentTool {
 					)), nil
 				}
 				text, sum := c.describeDispatch(ctx, parentSessionID, record, true)
-				if sum.State == SubagentRunning {
+				if sum.State == SubagentRunning || sum.State == SubagentStopping {
 					text += "\n\n" + stillRunningNote
 				}
 				return fantasy.WithResponseMetadata(fantasy.NewTextResponse(text),
@@ -275,7 +336,7 @@ func (c *coordinator) agentStatusTool() fantasy.AgentTool {
 				text, sum := c.describeDispatch(ctx, parentSessionID, record, false)
 				lines = append(lines, text)
 				meta.Agents = append(meta.Agents, sum)
-				running = running || sum.State == SubagentRunning
+				running = running || sum.State == SubagentRunning || sum.State == SubagentStopping
 			}
 			if running {
 				lines = append(lines, "", stillRunningNote)
@@ -318,6 +379,19 @@ type AgentStatusSummary struct {
 	Access    string        `json:"access"`
 	ToolCalls int           `json:"tool_calls"`
 	Cost      float64       `json:"cost,omitempty"`
+	// Model is provider/model. Reasoning is the effort in effect; both
+	// are display only and empty when unknown.
+	Model     string `json:"model,omitempty"`
+	Reasoning string `json:"reasoning,omitempty"`
+	// Display snapshot resolved when the status was taken. HasUsage
+	// separates a missing child session from a real zero.
+	ModelName      string `json:"model_name,omitempty"`
+	ProviderName   string `json:"provider_name,omitempty"`
+	ContextWindow  int64  `json:"context_window,omitempty"`
+	ContextUsed    int64  `json:"context_used,omitempty"`
+	EstimatedUsage bool   `json:"estimated_usage,omitempty"`
+	HasUsage       bool   `json:"has_usage,omitempty"`
+	Compacted      bool   `json:"compacted,omitempty"`
 }
 
 // summarizeDispatch reads one subagent's state. The registry is the
@@ -325,14 +399,19 @@ type AgentStatusSummary struct {
 // the rest, including those cut off by a restart.
 func (c *coordinator) summarizeDispatch(parentSessionID string, record *dispatchRecord, activity subAgentProgress) AgentStatusSummary {
 	sum := AgentStatusSummary{
-		Label:     record.Label,
-		State:     SubagentFinished,
-		Access:    record.Access,
-		ToolCalls: activity.toolCalls,
-		Cost:      activity.cost,
+		Label:          record.Label,
+		State:          SubagentFinished,
+		Access:         record.Access,
+		ToolCalls:      activity.toolCalls,
+		Cost:           activity.cost,
+		ContextUsed:    activity.contextUsed,
+		EstimatedUsage: activity.estimated,
+		HasUsage:       activity.hasUsage,
+		Compacted:      activity.compacted,
 	}
-	if record.LastReport != nil && record.LastReport.Failed {
-		sum.State = SubagentFailed
+	if record.LastReport != nil && !record.Open {
+		sum.State = SubagentStateForReport(record.LastReport.ReportState())
+		sum.Detail = record.LastReport.Detail
 	}
 	childID := c.sessions.CreateAgentToolSessionID(record.MessageID, record.CallID)
 	entry, ok := c.dispatched.Get(dispatchKey(parentSessionID, record.Label))
@@ -340,23 +419,59 @@ func (c *coordinator) summarizeDispatch(parentSessionID string, record *dispatch
 		if record.Open {
 			sum.State, sum.Detail = SubagentInterrupted, "Crush exited"
 		}
+		sum.Model, sum.Reasoning = record.runInfo()
+		c.applyStatusModel(&sum, nil)
 		return sum
 	}
+	var live *Model
+	if runner := entry.runner(); runner != nil {
+		m := runner.Model()
+		live = &m
+	}
+	if model, reasoning := entry.runInfo(); model != "" || reasoning != "" {
+		sum.Model, sum.Reasoning = model, reasoning
+	} else {
+		sum.Model, sum.Reasoning = record.runInfo()
+	}
+	c.applyStatusModel(&sum, live)
 	snap := entry.snapshot()
 	sum.State = snap.State.reported()
-	switch {
-	case snap.State == dispatchRunning:
-		if snap.StopReason != "" {
-			sum.State = SubagentStopping
-		}
-		sum.Timing = "for " + formatElapsed(time.Since(snap.Started))
-	case !snap.Ended.IsZero():
-		sum.Timing = formatElapsed(time.Since(snap.Ended)) + " ago"
+	if entry.stopping() {
+		sum.State = SubagentStopping
 	}
+	// The live entry's state is authoritative: a previous run's detail is
+	// stale here and only a stopped run has a reason to show.
+	sum.Detail = ""
+	sum.Timing = DispatchTiming(sum.State, snap.Started, snap.Ended, time.Now())
 	if snap.State == dispatchStopped {
 		sum.Detail = snap.StopReason
 	}
 	return sum
+}
+
+// applyStatusModel fills the display snapshot, preferring config so the
+// status row and the sidebar agree, and falling back to the runner's model
+// when config cannot resolve it.
+func (c *coordinator) applyStatusModel(sum *AgentStatusSummary, live *Model) {
+	var cfg *config.Config
+	if c.cfg != nil {
+		cfg = c.cfg.Config()
+	}
+	ref := config.ResolveModelRef(cfg, sum.Model)
+	if live != nil && live.ModelCfg.Model != "" {
+		if ref.ModelName == "" || ref.ModelName == ref.ModelID {
+			ref.ModelName = cmp.Or(live.CatwalkCfg.Name, live.ModelCfg.Model)
+		}
+		if !ref.Resolved {
+			if ref.ProviderName == "" || ref.ProviderName == ref.ProviderID {
+				ref.ProviderName = cmp.Or(live.ProviderName, live.ModelCfg.Provider)
+			}
+			ref.ContextWindow = live.CatwalkCfg.ContextWindow
+		}
+	}
+	sum.ModelName = ref.ModelName
+	sum.ProviderName = ref.ProviderName
+	sum.ContextWindow = ref.ContextWindow
 }
 
 // describeDispatch renders one subagent's status for the model.
@@ -373,6 +488,12 @@ func (c *coordinator) describeDispatch(ctx context.Context, parentSessionID stri
 		fmt.Fprintf(&sb, " %s", sum.Timing)
 	}
 	fmt.Fprintf(&sb, ", %s access, %d tool calls", sum.Access, sum.ToolCalls)
+	if sum.Model != "" {
+		fmt.Fprintf(&sb, ", model=%s", sum.Model)
+		if sum.Reasoning != "" {
+			fmt.Fprintf(&sb, ", reasoning=%s", sum.Reasoning)
+		}
+	}
 	if sum.Cost > 0 {
 		fmt.Fprintf(&sb, ", $%.2f", sum.Cost)
 	}
@@ -406,12 +527,20 @@ type subAgentProgress struct {
 	recentCalls []string
 	lastText    string
 	cost        float64
+	contextUsed int64
+	estimated   bool
+	hasUsage    bool
+	compacted   bool
 }
 
 func (c *coordinator) subAgentActivity(ctx context.Context, sessionID string) subAgentProgress {
 	var progress subAgentProgress
 	if session, err := c.sessions.Get(ctx, sessionID); err == nil {
 		progress.cost = session.Cost
+		progress.contextUsed = session.PromptTokens + session.CompletionTokens
+		progress.estimated = session.EstimatedUsage
+		progress.hasUsage = true
+		progress.compacted = session.SummaryMessageID != ""
 	}
 	msgs, err := c.messages.List(ctx, sessionID)
 	if err != nil {
@@ -487,10 +616,20 @@ func formatElapsed(d time.Duration) string {
 type DispatchState struct {
 	// CallID is the agent_dispatch tool call that started it.
 	CallID string
+	// RunID names the latest run the transcript knows about.
+	RunID string
 	// Open is true while it has not reported since it was dispatched or
 	// last reopened. An open dispatch is either still running or was cut
 	// off; only the backend can say which.
 	Open bool
+	// State, Detail, and ReportedAt describe the latest report.
+	State      message.SubAgentReportState
+	Detail     string
+	ReportedAt int64
+	// Model and Reasoning are the latest run info known from the
+	// transcript, for replay after a reload.
+	Model     string
+	Reasoning string
 }
 
 // LatestDispatches returns, for each subagent label in a parent transcript,
@@ -505,7 +644,17 @@ func LatestDispatches(msgs []*message.Message) map[string]DispatchState {
 	records := dispatchHistory(plain)
 	states := make(map[string]DispatchState, len(records.byLabel))
 	for label, record := range records.byLabel {
-		states[label] = DispatchState{CallID: record.CallID, Open: record.Open}
+		model, reasoning := record.runInfo()
+		states[label] = DispatchState{
+			CallID:     record.CallID,
+			RunID:      record.RunID,
+			Open:       record.Open,
+			State:      record.State,
+			Detail:     record.Detail,
+			ReportedAt: record.ReportedAt,
+			Model:      model,
+			Reasoning:  reasoning,
+		}
 	}
 	return states
 }

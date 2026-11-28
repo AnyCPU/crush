@@ -963,7 +963,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	}
 	// Generate title from the first real (non-shell) user prompt in the
 	// background; Run must not wait on it. CancelAll drains it instead.
-	if !hasUserTextMessage(msgs) {
+	// Subagents already have a title and should not spend tokens, or add
+	// cost and context usage, generating another.
+	if !a.isSubAgent && !hasUserTextMessage(msgs) {
 		titleCtx := context.WithoutCancel(ctx)
 		a.titles.begin()
 		go func() {
@@ -1237,6 +1239,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				}
 			}
 			currentAssistant.AddFinish(finishReason, finishMessage, finishDetails)
+			currentAssistant.SetFinishReasoning(effectiveReasoningEffort(largeModel))
 			currentAssistant.PrismModelID, currentAssistant.PrismModelName = extractPrismModel(stepResult.ProviderMetadata)
 			currentAssistant.PrismHypercreditSavings, currentAssistant.PrismDollarSavings = extractPrismSavings(stepResult.ProviderMetadata)
 			sessionLock.Lock()
@@ -1674,6 +1677,7 @@ func (a *sessionAgent) summarize(ctx context.Context, largeModel Model, sessionI
 		finishReason = message.FinishReasonEndTurn
 	}
 	summaryMessage.AddFinish(finishReason, finishMessage, finishDetails)
+	summaryMessage.SetFinishReasoning(effectiveReasoningEffort(largeModel))
 	err = a.messages.Update(genCtx, summaryMessage)
 	if err != nil {
 		return err
@@ -1974,7 +1978,7 @@ func (a *sessionAgent) GenerateTitle(ctx context.Context, sessionID string, user
 // generateTitle is GenerateTitle without tracking, for callers that
 // register with a.titles themselves.
 func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, userPrompt string) {
-	if userPrompt == "" {
+	if a.isSubAgent || userPrompt == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, titleTimeout)

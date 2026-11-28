@@ -104,6 +104,7 @@ func TestRunSubAgentMaybeBackground_Background(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	})
+	agent.model.ModelCfg.Model = "mock-model"
 
 	resp, err := coord.runSubAgentMaybeBackground(t.Context(), AgentToolName, accessRead, subAgentParams{
 		Agent:          agent,
@@ -122,6 +123,7 @@ func TestRunSubAgentMaybeBackground_Background(t *testing.T) {
 	label := meta.Label
 	assert.True(t, strings.HasSuffix(label, "-agent-999999"), label)
 	assert.Equal(t, "long task", meta.Task)
+	assert.Equal(t, "test-provider/mock-model", meta.RunModel)
 
 	entry, ok := coord.dispatched.Get(dispatchKey(parent.ID, label))
 	require.True(t, ok, "backgrounded subagent must be in the registry")

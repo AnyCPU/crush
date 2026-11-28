@@ -484,10 +484,11 @@ func messageToProto(m message.Message) proto.Message {
 			})
 		case message.Finish:
 			msg.Parts = append(msg.Parts, proto.Finish{
-				Reason:  proto.FinishReason(v.Reason),
-				Time:    v.Time,
-				Message: v.Message,
-				Details: v.Details,
+				Reason:    proto.FinishReason(v.Reason),
+				Time:      v.Time,
+				Message:   v.Message,
+				Details:   v.Details,
+				Reasoning: v.Reasoning,
 			})
 		case message.ImageURLContent:
 			msg.Parts = append(msg.Parts, proto.ImageURLContent{URL: v.URL, Detail: v.Detail})
@@ -501,10 +502,14 @@ func messageToProto(m message.Message) proto.Message {
 			})
 		case message.SubAgentReport:
 			msg.Parts = append(msg.Parts, proto.SubAgentReport{
-				Label:  v.Label,
-				Output: v.Output,
-				Failed: v.Failed,
-				Model:  v.Model,
+				Label:     v.Label,
+				Output:    v.Output,
+				Failed:    v.Failed,
+				RunID:     v.RunID,
+				State:     v.State,
+				Detail:    v.Detail,
+				Model:     v.Model,
+				Reasoning: v.Reasoning,
 			})
 		}
 	}

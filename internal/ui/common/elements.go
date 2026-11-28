@@ -115,8 +115,120 @@ func ModelInfo(t *styles.Styles, modelName, providerName, reasoningInfo string, 
 	)
 }
 
+// SubAgentInfo is the stacked model and usage block shown under a subagent's
+// name in the sidebar.
+type SubAgentInfo struct {
+	ModelName      string
+	ProviderName   string
+	Reasoning      string
+	ContextUsed    int64
+	ContextWindow  int64
+	Cost           float64
+	EstimatedUsage bool
+	HasUsage       bool
+	Compacted      bool
+}
+
+// SubAgentInfoBlock renders the rows that have data: model name, provider,
+// reasoning effort, and context usage with cost. It never adds icons or
+// key=value prefixes. Zero context and cost are shown as "-", while a
+// subagent whose session is unknown omits the usage line entirely.
+func SubAgentInfoBlock(t *styles.Styles, info SubAgentInfo, width int) string {
+	if width <= 2 {
+		return ""
+	}
+	lines := make([]string, 0, 4)
+	add := func(style lipgloss.Style, text string) {
+		if text == "" {
+			return
+		}
+		lines = append(lines, "  "+style.Render(ansi.Truncate(text, width-2, "…")))
+	}
+	add(t.ModelInfo.Name, info.ModelName)
+	if info.ModelName != "" && info.ProviderName != "" {
+		add(t.ModelInfo.Provider, "via "+info.ProviderName)
+	}
+	if info.Reasoning != "" {
+		add(t.ModelInfo.Reasoning.PaddingLeft(0), "reasoning "+strings.ToLower(strings.TrimSpace(info.Reasoning)))
+	}
+	if info.HasUsage {
+		detail := FormatSubAgentUsage(
+			info.ContextUsed, info.ContextWindow, info.Cost,
+			info.EstimatedUsage, info.Compacted,
+		)
+		if detail != "-" {
+			if ansi.StringWidth("  "+detail) > width {
+				// Preserve cost before truncation can hide it.
+				detail = formatSubAgentUsageNoPercentage(info.ContextUsed, info.Cost)
+			}
+			if info.Cost > 0 && ansi.StringWidth("  "+detail) > width {
+				detail = FormatSubAgentCost(info.Cost)
+			}
+			lines = append(lines, "  "+ansi.Truncate(detail, width-2, "…"))
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return lipgloss.NewStyle().Width(width).Render(strings.Join(lines, "\n"))
+}
+
+// FormatSubAgentTokens renders a raw token count, or "-" for zero.
+func FormatSubAgentTokens(tokens int64) string {
+	if tokens <= 0 {
+		return "-"
+	}
+	return "(" + strconv.FormatInt(tokens, 10) + ")"
+}
+
+// FormatSubAgentContext renders context usage without cost. A compacted
+// session or an unknown context window shows the raw token count only.
+func FormatSubAgentContext(tokens, contextWindow int64, estimated, compacted bool) string {
+	tokensText := FormatSubAgentTokens(tokens)
+	if tokensText == "-" || compacted || contextWindow <= 0 {
+		return tokensText
+	}
+	percentage := int((float64(tokens) / float64(contextWindow)) * 100)
+	prefix := ""
+	if estimated {
+		prefix = "~"
+	}
+	return fmt.Sprintf("%s%d%% %s", prefix, percentage, tokensText)
+}
+
+// FormatSubAgentCost renders money spent, or "-" for zero.
+func FormatSubAgentCost(cost float64) string {
+	if cost <= 0 {
+		return "-"
+	}
+	return fmt.Sprintf("$%.2f", cost)
+}
+
+// FormatSubAgentUsage combines context usage and cost, collapsing a pair of
+// zero placeholders into a single "-".
+func FormatSubAgentUsage(tokens, contextWindow int64, cost float64, estimated, compacted bool) string {
+	contextText := FormatSubAgentContext(tokens, contextWindow, estimated, compacted)
+	costText := FormatSubAgentCost(cost)
+	if contextText == "-" && costText == "-" {
+		return "-"
+	}
+	return contextText + " " + costText
+}
+
+// This narrow-width fallback keeps raw tokens and cost, dropping the least
+// important percentage first.
+func formatSubAgentUsageNoPercentage(tokens int64, cost float64) string {
+	contextText := FormatSubAgentTokens(tokens)
+	costText := FormatSubAgentCost(cost)
+	if contextText == "-" && costText == "-" {
+		return "-"
+	}
+	return contextText + " " + costText
+}
+
 // formatTokensAndCost formats token usage and cost with appropriate units
-// (K/M) and percentage of context window.
+// (K/M) and percentage of context window. The main model display keeps this
+// compact form; subagent views use the raw formatters above.
 func formatTokensAndCost(t *styles.Styles, tokens, contextWindow int64, cost float64, estimated bool) string {
 	var formattedTokens string
 	switch {

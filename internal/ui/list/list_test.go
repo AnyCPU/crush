@@ -936,3 +936,64 @@ func TestList_Restyle_KeepsHeights(t *testing.T) {
 	require.Equal(t, 2, items[19].renderHits)
 	require.Equal(t, 1, items[10].renderHits, "off-screen items keep their cached render")
 }
+
+func TestListRestoreOffset(t *testing.T) {
+	t.Parallel()
+
+	items := []Item{
+		newTrackedItem("a", "a"),
+		newTrackedItem("b", "b"),
+		newTrackedItem("c", "c"),
+		newTrackedItem("d", "d"),
+	}
+	l := NewList(items...)
+	l.SetSize(10, 2)
+
+	l.RestoreOffset(2, 0)
+	idx, line := l.ScrollPosition()
+	require.Equal(t, 2, idx)
+	require.Equal(t, 0, line)
+
+	l.RestoreOffset(-4, -2)
+	idx, line = l.ScrollPosition()
+	require.Equal(t, 0, idx, "a negative index is clamped")
+	require.Equal(t, 0, line, "a negative line offset is clamped")
+
+	l.RestoreOffset(99, 1)
+	idx, line = l.ScrollPosition()
+	require.Equal(t, len(items)-1, idx, "an index past the end is clamped")
+	require.Equal(t, 1, line)
+}
+
+func TestListVisibleItems(t *testing.T) {
+	t.Parallel()
+
+	items := []Item{
+		newTrackedItem("a", "a"),
+		newTrackedItem("b", "b"),
+		newTrackedItem("c", "c"),
+		newTrackedItem("d", "d"),
+	}
+	l := NewList(items...)
+	l.SetSize(10, 2)
+	l.RestoreOffset(1, 0)
+
+	require.Equal(t, []Item{items[1], items[2]}, l.VisibleItems())
+}
+
+func TestListSetItemsKeepsOffsetForSameItems(t *testing.T) {
+	t.Parallel()
+
+	items := []Item{newTrackedItem("a", "a"), newTrackedItem("b", "b"), newTrackedItem("c", "c")}
+	l := NewList(items...)
+	l.SetSize(10, 1)
+	l.RestoreOffset(1, 0)
+
+	l.SetItems(items...)
+	idx, _ := l.ScrollPosition()
+	require.Equal(t, 1, idx, "re-rendering the same slice must not jump to the top")
+
+	l.SetItems(items[0], items[2])
+	idx, _ = l.ScrollPosition()
+	require.Equal(t, 1, idx, "a shorter list clamps instead of jumping to the top")
+}

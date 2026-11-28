@@ -269,6 +269,9 @@ type testWorkspace struct {
 	cfg               *config.Config
 	setMainCalledWith string
 	updateCalls       int
+	preferredCalls    int
+	preferredScopes   []config.Scope
+	preferredTypes    []config.SelectedModelType
 	agentReady        bool
 	agentBusy         bool
 	runPrompts        []string
@@ -329,7 +332,10 @@ func (w *testWorkspace) SetCompactMode(scope config.Scope, compact bool) error {
 	return nil
 }
 
-func (w *testWorkspace) UpdatePreferredModel(_ config.Scope, modelType config.SelectedModelType, model config.SelectedModel) error {
+func (w *testWorkspace) UpdatePreferredModel(scope config.Scope, modelType config.SelectedModelType, model config.SelectedModel) error {
+	w.preferredCalls++
+	w.preferredScopes = append(w.preferredScopes, scope)
+	w.preferredTypes = append(w.preferredTypes, modelType)
 	w.cfg.Models[modelType] = model
 	return nil
 }
@@ -1110,4 +1116,306 @@ func TestStatusModeBadge(t *testing.T) {
 		s.SetMode(tc.mode, tc.perm)
 		require.Contains(t, ansi.Strip(s.modeBadge()), tc.badge, tc.name)
 	}
+}
+
+func TestCycleEffortKeyBinding(t *testing.T) {
+	t.Parallel()
+
+	km := DefaultKeyMap()
+	require.Equal(t, []string{"alt+e"}, km.CycleEffort.Keys())
+}
+
+func reasoningModel(levels ...string) catwalk.Model {
+	return catwalk.Model{
+		ID: "reasoner",
+		Reasoning: catwalk.Reasoning{
+			Thinking:           catwalk.ThinkingToggleable,
+			EffortLevels:       catwalk.NewEffortLevels(levels...),
+			DefaultEffortLevel: "medium",
+		},
+	}
+}
+
+// newAgentModelUI builds a UI whose coder agent uses model and sel. It
+// returns the workspace so tests can inspect the writes.
+func newAgentModelUI(t *testing.T, model catwalk.Model, sel config.SelectedModel) (*UI, *testWorkspace) {
+	t.Helper()
+
+	u, ws := newPlanUI(t, "sess-1")
+	u.attachments = attachments.New(nil, attachments.Keymap{})
+	ws.cfg.Providers.Set("test-provider", config.ProviderConfig{
+		ID:     "test-provider",
+		Models: []catwalk.Model{model},
+	})
+	sel.Provider = "test-provider"
+	sel.Model = model.ID
+	ws.cfg.Agents = map[string]config.Agent{
+		config.AgentCoder: {Model: config.SelectedModelTypeLarge},
+	}
+	ws.cfg.Models = map[config.SelectedModelType]config.SelectedModel{
+		config.SelectedModelTypeLarge: sel,
+	}
+	return u, ws
+}
+
+func TestCycleReasoningEffortAdvancesAndWraps(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newAgentModelUI(t, reasoningModel("low", "medium", "high"), config.SelectedModel{ReasoningEffort: "low"})
+
+	require.NotNil(t, u.cycleReasoningEffort())
+	require.Equal(t, "medium", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort)
+	require.NotNil(t, u.cycleReasoningEffort())
+	require.Equal(t, "high", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort)
+	require.NotNil(t, u.cycleReasoningEffort())
+	require.Equal(t, "low", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort)
+
+	require.Equal(t, 3, ws.preferredCalls)
+	require.Equal(t, []config.Scope{config.ScopeGlobal, config.ScopeGlobal, config.ScopeGlobal}, ws.preferredScopes)
+	require.Equal(t, config.SelectedModelTypeLarge, ws.preferredTypes[0])
+}
+
+func TestCycleReasoningEffortStartsFromDefaultWhenSavedValueIsInvalid(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newAgentModelUI(t, reasoningModel("low", "medium", "high"), config.SelectedModel{ReasoningEffort: "ultra"})
+
+	u.cycleReasoningEffort()
+	require.Equal(t, "high", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort,
+		"the default medium is running, so the next level is high")
+}
+
+func TestCycleReasoningEffortStartsAtFirstLevelWhenNothingIsValid(t *testing.T) {
+	t.Parallel()
+
+	model := reasoningModel("low", "medium", "high")
+	model.Reasoning.DefaultEffortLevel = "ultra"
+	u, ws := newAgentModelUI(t, model, config.SelectedModel{ReasoningEffort: "nope"})
+
+	u.cycleReasoningEffort()
+	require.Equal(t, "low", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort)
+}
+
+func TestCycleReasoningEffortSingleLevelDoesNotWrite(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newAgentModelUI(t, reasoningModel("high"), config.SelectedModel{ReasoningEffort: "high"})
+
+	u.cycleReasoningEffort()
+	require.Equal(t, "high", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort)
+	require.Zero(t, ws.preferredCalls)
+}
+
+func TestCycleReasoningEffortTogglesThinking(t *testing.T) {
+	t.Parallel()
+
+	model := catwalk.Model{
+		ID: "thinker",
+		Reasoning: catwalk.Reasoning{
+			Thinking: catwalk.ThinkingToggleable,
+		},
+	}
+	u, ws := newAgentModelUI(t, model, config.SelectedModel{})
+
+	u.cycleReasoningEffort()
+	require.True(t, ws.cfg.Models[config.SelectedModelTypeLarge].Think)
+	u.cycleReasoningEffort()
+	require.False(t, ws.cfg.Models[config.SelectedModelTypeLarge].Think)
+}
+
+func TestCycleReasoningEffortAlwaysThinks(t *testing.T) {
+	t.Parallel()
+
+	model := catwalk.Model{
+		ID: "always",
+		Reasoning: catwalk.Reasoning{
+			Thinking: catwalk.ThinkingAlways,
+		},
+	}
+	u, ws := newAgentModelUI(t, model, config.SelectedModel{})
+
+	cmd := u.cycleReasoningEffort()
+	require.NotNil(t, cmd)
+	require.Zero(t, ws.preferredCalls)
+	require.False(t, ws.cfg.Models[config.SelectedModelTypeLarge].Think)
+
+	msg, ok := cmd().(util.InfoMsg)
+	require.True(t, ok)
+	require.Contains(t, msg.Msg, "always reasons")
+	require.Zero(t, ws.updateCalls)
+}
+
+func TestCycleReasoningEffortIgnoresNonReasoningModel(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newAgentModelUI(t, catwalk.Model{ID: "plain"}, config.SelectedModel{})
+
+	cmd := u.cycleReasoningEffort()
+	require.NotNil(t, cmd)
+	require.Zero(t, ws.preferredCalls)
+
+	msg, ok := cmd().(util.InfoMsg)
+	require.True(t, ok)
+	require.Contains(t, msg.Msg, "does not support reasoning")
+	require.Zero(t, ws.updateCalls)
+}
+
+func TestCycleReasoningEffortGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil config", func(t *testing.T) {
+		t.Parallel()
+
+		u := newTestUIWithConfig(t, nil)
+		cmd := u.cycleReasoningEffort()
+		require.NotNil(t, cmd)
+
+		msg, ok := cmd().(util.InfoMsg)
+		require.True(t, ok)
+		require.Contains(t, msg.Msg, "configuration not found")
+	})
+
+	t.Run("missing coder agent", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := &config.Config{
+			Providers: csync.NewMap[string, config.ProviderConfig](),
+		}
+		u := newTestUIWithConfig(t, cfg)
+		cmd := u.cycleReasoningEffort()
+		require.NotNil(t, cmd)
+
+		msg, ok := cmd().(util.InfoMsg)
+		require.True(t, ok)
+		require.Contains(t, msg.Msg, "agent configuration not found")
+	})
+
+	t.Run("missing model", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := &config.Config{
+			Providers: csync.NewMap[string, config.ProviderConfig](),
+			Agents:    map[string]config.Agent{config.AgentCoder: {Model: config.SelectedModelTypeLarge}},
+			Models: map[config.SelectedModelType]config.SelectedModel{
+				config.SelectedModelTypeLarge: {Provider: "missing", Model: "missing"},
+			},
+		}
+		u := newTestUIWithConfig(t, cfg)
+		cmd := u.cycleReasoningEffort()
+		require.NotNil(t, cmd)
+
+		msg, ok := cmd().(util.InfoMsg)
+		require.True(t, ok)
+		require.Contains(t, msg.Msg, "not found")
+	})
+}
+
+func TestCycleReasoningEffortAppliesToNextMessageWhenBusy(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newAgentModelUI(t, reasoningModel("low", "medium", "high"), config.SelectedModel{ReasoningEffort: "low"})
+	ws.agentBusy = true
+	u.agentBusyCache.set(true)
+
+	u.cycleReasoningEffort()
+	require.Equal(t, "medium", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort)
+	require.Equal(t, " (applies to your next message)", u.nextMessageNote())
+}
+
+func TestCycleEffortKeyDispatch(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newAgentModelUI(t, reasoningModel("low", "medium", "high"), config.SelectedModel{ReasoningEffort: "low"})
+	u.keyMap = DefaultKeyMap()
+	u.state = uiChat
+	u.focus = uiFocusEditor
+
+	u.handleKeyPressMsg(tea.KeyPressMsg{Code: 'e', Mod: tea.ModAlt})
+	require.Equal(t, "medium", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort)
+
+	u.handleKeyPressMsg(tea.KeyPressMsg{Code: 'e', Mod: tea.ModAlt, IsRepeat: true})
+	require.Equal(t, "medium", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort,
+		"auto-repeat must not churn config writes")
+}
+
+func TestCycleEffortKeyIsSwallowedByOpenDialog(t *testing.T) {
+	t.Parallel()
+
+	u, ws := newAgentModelUI(t, reasoningModel("low", "medium", "high"), config.SelectedModel{ReasoningEffort: "low"})
+	u.keyMap = DefaultKeyMap()
+	u.state = uiChat
+	u.focus = uiFocusEditor
+	u.dialog.OpenDialog(dialog.NewQuit(u.com, 0))
+
+	u.handleKeyPressMsg(tea.KeyPressMsg{Code: 'e', Mod: tea.ModAlt})
+	require.Equal(t, "low", ws.cfg.Models[config.SelectedModelTypeLarge].ReasoningEffort,
+		"dialogs keep key priority")
+}
+
+func TestCycleEffortAppearsInHelp(t *testing.T) {
+	t.Parallel()
+
+	u, _ := newAgentModelUI(t, reasoningModel("low", "high"), config.SelectedModel{})
+	u.keyMap = DefaultKeyMap()
+	u.state = uiChat
+	u.agentReady = true
+	u.agentModel = workspace.AgentModel{CatwalkCfg: reasoningModel("low", "high")}
+
+	helpKeys := func(groups ...[]key.Binding) []string {
+		var keys []string
+		for _, group := range groups {
+			for _, bind := range group {
+				keys = append(keys, bind.Help().Key)
+			}
+		}
+		return keys
+	}
+
+	require.Contains(t, helpKeys(u.ShortHelp()), "alt+e")
+	require.Contains(t, helpKeys(slices.Concat(u.FullHelp()...)), "alt+e")
+}
+
+func TestCycleEffortBinding(t *testing.T) {
+	t.Parallel()
+
+	t.Run("hidden without a model", func(t *testing.T) {
+		t.Parallel()
+
+		u := &UI{keyMap: DefaultKeyMap()}
+		_, ok := u.cycleEffortBinding()
+		require.False(t, ok)
+	})
+
+	t.Run("shows effort for level models", func(t *testing.T) {
+		t.Parallel()
+
+		u := &UI{keyMap: DefaultKeyMap(), agentReady: true}
+		u.agentModel = workspace.AgentModel{CatwalkCfg: reasoningModel("low", "high")}
+		bind, ok := u.cycleEffortBinding()
+		require.True(t, ok)
+		require.Equal(t, "effort", bind.Help().Desc)
+	})
+
+	t.Run("shows thinking for toggleable models", func(t *testing.T) {
+		t.Parallel()
+
+		u := &UI{keyMap: DefaultKeyMap(), agentReady: true}
+		u.agentModel = workspace.AgentModel{CatwalkCfg: catwalk.Model{
+			Reasoning: catwalk.Reasoning{Thinking: catwalk.ThinkingToggleable},
+		}}
+		bind, ok := u.cycleEffortBinding()
+		require.True(t, ok)
+		require.Equal(t, "thinking", bind.Help().Desc)
+	})
+
+	t.Run("hidden when thinking cannot toggle", func(t *testing.T) {
+		t.Parallel()
+
+		u := &UI{keyMap: DefaultKeyMap(), agentReady: true}
+		u.agentModel = workspace.AgentModel{CatwalkCfg: catwalk.Model{
+			Reasoning: catwalk.Reasoning{Thinking: catwalk.ThinkingAlways},
+		}}
+		_, ok := u.cycleEffortBinding()
+		require.False(t, ok)
+	})
 }

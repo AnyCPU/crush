@@ -183,6 +183,8 @@ type Finish struct {
 	Time    int64        `json:"time"`
 	Message string       `json:"message,omitempty"`
 	Details string       `json:"details,omitempty"`
+	// Reasoning is the effort level in effect for this turn, for display.
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 func (Finish) isPart() {}
@@ -201,8 +203,17 @@ type SubAgentReport struct {
 	Label  string `json:"label"`
 	Output string `json:"output"`
 	Failed bool   `json:"failed,omitempty"`
+	// RunID names the run that produced this report.
+	RunID string `json:"run_id,omitempty"`
+	// State is the recorded outcome; empty on old reports.
+	State message.SubAgentReportState `json:"state,omitempty"`
+	// Detail explains a non-finished state, such as a stop reason.
+	Detail string `json:"detail,omitempty"`
 	// Model is provider/model, for display.
 	Model string `json:"model,omitempty"`
+	// Reasoning is the effort in effect, for display; empty when the
+	// model has no effort levels.
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 func (SubAgentReport) isPart() {}

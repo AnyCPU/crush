@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/message"
@@ -61,6 +62,81 @@ func TestReplayDispatchReportsSettlesDeadSubAgents(t *testing.T) {
 	require.False(t, ok, "a refused dispatch never started, so it has no status")
 }
 
+// A follow-up that moved the subagent to another model must survive a
+// reload: the transcript's latest send wins over the original dispatch.
+func TestReplayDispatchAppliesLatestModelSwitch(t *testing.T) {
+	t.Parallel()
+	sty := styles.CharmtonePantera()
+	item := replayDispatchItem(t, &sty, "m1", "c1", "moved", false)
+
+	dispatchMeta, err := json.Marshal(agent.AgentDispatchResponseMetadata{
+		Label:        "moved",
+		RunModel:     "mock/one",
+		RunReasoning: "high",
+	})
+	require.NoError(t, err)
+	sendMeta, err := json.Marshal(agent.AgentSendResponseMetadata{
+		Label:        "moved",
+		Reopened:     true,
+		RunModel:     "mock/two",
+		RunReasoning: "low",
+	})
+	require.NoError(t, err)
+	item.SetResult(&message.ToolResult{
+		ToolCallID: "c1",
+		Name:       agent.AgentDispatchToolName,
+		Content:    "started",
+		Metadata:   string(dispatchMeta),
+	})
+
+	msgs := []*message.Message{
+		{ID: "m1", Role: message.Assistant, Parts: []message.ContentPart{item.ToolCall()}},
+		{ID: "t1", Role: message.Tool, Parts: []message.ContentPart{
+			message.ToolResult{
+				ToolCallID: "c1",
+				Name:       agent.AgentDispatchToolName,
+				Content:    "started",
+				Metadata:   string(dispatchMeta),
+			},
+		}},
+		{ID: "t2", Role: message.Tool, Parts: []message.ContentPart{
+			message.ToolResult{
+				ToolCallID: "c2",
+				Name:       agent.AgentSendToolName,
+				Metadata:   string(sendMeta),
+			},
+		}},
+	}
+
+	replayDispatchReports([]chat.MessageItem{item}, msgs, func(_, _ string) bool { return false })
+
+	status, ok := item.DispatchStatus()
+	require.True(t, ok)
+	require.Equal(t, "mock/two", status.Model)
+	require.Equal(t, "low", status.Reasoning)
+}
+
+// A live report carries the model and effort the subagent finished on, so
+// the sidebar and transcript update without waiting for a reload.
+func TestReportUpdatesDispatchRunInfo(t *testing.T) {
+	t.Parallel()
+	u := newTestUI()
+	item := replayDispatchItem(t, u.com.Styles, "m1", "c1", "akiko-bugs", false)
+	u.chat.AppendMessages(item)
+
+	u.markDispatchReported(message.SubAgentReport{
+		Label:     "akiko-bugs",
+		Model:     "mock/final",
+		Reasoning: "max",
+	}, time.Now())
+
+	status, ok := item.DispatchStatus()
+	require.True(t, ok)
+	require.False(t, status.Running)
+	require.Equal(t, "mock/final", status.Model)
+	require.Equal(t, "max", status.Reasoning)
+}
+
 // A report waits in the prompt queue until the model reads it, but its
 // subagent has finished, so seeing it queued stops the dispatch spinner.
 func TestQueuedReportSettlesItsDispatch(t *testing.T) {
@@ -80,4 +156,77 @@ func TestQueuedReportSettlesItsDispatch(t *testing.T) {
 	status, ok = other.DispatchStatus()
 	require.True(t, ok)
 	require.True(t, status.Running, "only the reported subagent settles")
+}
+
+// A report from an earlier run that lands after a reopen must not settle
+// the newer run; the matching report still does.
+func TestLateReportDoesNotSettleReopenedRun(t *testing.T) {
+	t.Parallel()
+
+	u := newTestUI()
+	item := replayDispatchItem(t, u.com.Styles, "m1", "c1", "akiko-bugs", false)
+	u.chat.AppendMessages(item)
+
+	item.MarkDispatchReportedAt(message.SubAgentReport{
+		Label: "akiko-bugs",
+		RunID: "child#1",
+		State: message.SubAgentReportFinished,
+	}, time.Now())
+	item.MarkDispatchRunning("child#2")
+
+	u.markDispatchReported(message.SubAgentReport{
+		Label:  "akiko-bugs",
+		RunID:  "child#1",
+		State:  message.SubAgentReportStopped,
+		Detail: "late",
+	}, time.Now())
+
+	status, ok := item.DispatchStatus()
+	require.True(t, ok)
+	require.True(t, status.Running, "the late report settles nothing")
+	require.Equal(t, "child#2", status.RunID)
+	require.Equal(t, message.SubAgentReportFinished, status.State)
+
+	u.markDispatchReported(message.SubAgentReport{
+		Label:  "akiko-bugs",
+		RunID:  "child#2",
+		State:  message.SubAgentReportFailed,
+		Detail: "boom",
+	}, time.Now())
+
+	status, _ = item.DispatchStatus()
+	require.False(t, status.Running)
+	require.Equal(t, message.SubAgentReportFailed, status.State)
+	require.Equal(t, "boom", status.Detail)
+}
+
+// Replaying a stored transcript recovers the report's state, detail, and
+// timestamp, so a reloaded session shows the same rows as the live one.
+func TestReplayDispatchReportsAppliesReportState(t *testing.T) {
+	t.Parallel()
+
+	sty := styles.CharmtonePantera()
+	item := replayDispatchItem(t, &sty, "m1", "c1", "audit", false)
+	msgs := []*message.Message{
+		{ID: "m1", Role: message.Assistant, Parts: []message.ContentPart{item.ToolCall()}},
+		{ID: "u1", Role: message.User, CreatedAt: 1700000000, Parts: []message.ContentPart{
+			message.SubAgentReport{
+				Label:  "audit",
+				Output: "failed",
+				RunID:  "child#1",
+				State:  message.SubAgentReportFailed,
+				Detail: "boom",
+			},
+		}},
+	}
+
+	replayDispatchReports([]chat.MessageItem{item}, msgs, func(_, _ string) bool { return false })
+
+	status, ok := item.DispatchStatus()
+	require.True(t, ok)
+	require.False(t, status.Running)
+	require.Equal(t, "child#1", status.RunID)
+	require.Equal(t, message.SubAgentReportFailed, status.State)
+	require.Equal(t, "boom", status.Detail)
+	require.Equal(t, time.Unix(1700000000, 0), status.Finished)
 }

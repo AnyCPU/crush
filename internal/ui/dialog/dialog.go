@@ -109,12 +109,7 @@ func (d *Overlay) HandlesHover() bool {
 
 // ContainsDialog checks if a dialog with the specified ID exists.
 func (d *Overlay) ContainsDialog(dialogID string) bool {
-	for _, dialog := range d.dialogs {
-		if dialog.ID() == dialogID {
-			return true
-		}
-	}
-	return false
+	return d.Dialog(dialogID) != nil
 }
 
 // OpenDialog opens a new dialog to the stack.
