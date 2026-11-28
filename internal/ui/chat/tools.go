@@ -21,6 +21,7 @@ import (
 	"github.com/charmbracelet/crush/internal/stringext"
 	"github.com/charmbracelet/crush/internal/ui/anim"
 	"github.com/charmbracelet/crush/internal/ui/common"
+	"github.com/charmbracelet/crush/internal/ui/diffview"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
@@ -177,6 +178,15 @@ type baseToolMessageItem struct {
 	sty             *styles.Styles
 	anim            *anim.Anim
 	expandedContent bool
+
+	// rendered, animDrawn and renderedTimer describe the last render:
+	// whether it drew the spinner, and the timer text it was based on.
+	// Once a running tool's input is complete most renderers stop
+	// drawing the spinner, and only the timer can change what they
+	// draw, so animation frames re-render the item only when it does.
+	rendered      bool
+	animDrawn     bool
+	renderedTimer string
 }
 
 // LiveOutputItem is implemented by tool items that can show output while
@@ -362,12 +372,33 @@ func (t *baseToolMessageItem) restyleAnim() {
 // the rendered output but is invisible to the per-item caches. Without
 // the bump the list cache would serve the previously rendered frame
 // indefinitely and the spinner would appear frozen.
+//
+// When the last render did not draw the spinner, a frame cannot change
+// the output, so the item only bumps once the timer text it showed is
+// out of date. The anim still advances, so it keeps its phase for when
+// it is drawn again.
 func (t *baseToolMessageItem) Advance() bool {
 	if !t.isSpinning() || !t.anim.Advance() {
 		return false
 	}
+	if !t.renderStale() {
+		return false
+	}
 	t.Bump()
 	return true
+}
+
+// timerKey returns the time-dependent text a running tool can draw
+// without its spinner: its own elapsed time and the turn's.
+func (t *baseToolMessageItem) timerKey() string {
+	return common.FormatDuration(t.elapsed()) + "|" + common.CurrentElapsed()
+}
+
+// renderStale reports whether a running tool's last render may no longer
+// match what a render now would draw: there was none, it drew the
+// spinner, or the timer has moved on since.
+func (t *baseToolMessageItem) renderStale() bool {
+	return !t.rendered || t.animDrawn || t.renderedTimer != t.timerKey()
 }
 
 // RawRender implements [MessageItem].
@@ -378,9 +409,17 @@ func (t *baseToolMessageItem) RawRender(width int) string {
 	}
 
 	content, height, ok := t.getCachedRender(toolItemWidth)
-	// if we are spinning or there is no cache rerender
-	if !ok || t.isSpinning() {
+	// Rerender when there is no cache, or while running when the cached
+	// render may be out of date. Every other change clears the cache.
+	if !ok || (t.isSpinning() && t.renderStale()) {
+		// Take the timer before rendering, so a second that ticks over
+		// mid-render makes the next frame render again.
+		timer := t.timerKey()
+		t.anim.TakeDrawn()
 		content = t.renderTool(toolItemWidth)
+		t.rendered = true
+		t.animDrawn = t.anim.TakeDrawn()
+		t.renderedTimer = timer
 
 		// Prepend hook indicator if hooks ran for this tool call.
 		if t.result != nil {
@@ -450,11 +489,7 @@ func (t *baseToolMessageItem) Render(width int) string {
 	} else {
 		prefix = t.sty.Messages.ToolCallBlurred.Render()
 	}
-	lines := strings.Split(t.RawRender(width), "\n")
-	for i, ln := range lines {
-		lines[i] = prefix + ln
-	}
-	out := strings.Join(lines, "\n")
+	out := prefixLines(t.RawRender(width), prefix)
 	if useCache {
 		t.setCachedPrefixedRender(out, width, key)
 	}
@@ -1224,23 +1259,33 @@ func toolOutputDiffContent(sty *styles.Styles, file, oldContent, newContent stri
 		formatter = formatter.Split()
 	}
 
-	formatted := formatter.String()
-	lines := strings.Split(formatted, "\n")
-
-	// Truncate if needed.
-	maxLines := collapsedMaxLines(len(lines))
-	if expanded {
-		maxLines = len(lines)
-	}
-
-	if len(lines) > maxLines && !expanded {
+	formatted, hidden := renderToolDiff(formatter, expanded)
+	if hidden > 0 {
 		truncMsg := sty.Tool.DiffTruncation.
 			Width(bodyWidth).
-			Render(fmt.Sprintf(assistantMessageTruncateFormat, len(lines)-maxLines))
-		formatted = strings.Join(lines[:maxLines], "\n") + "\n" + truncMsg
+			Render(fmt.Sprintf(assistantMessageTruncateFormat, hidden))
+		formatted = formatted + "\n" + truncMsg
 	}
 
 	return sty.Tool.Body.Render(formatted)
+}
+
+// renderToolDiff renders a diff and returns the rows to show and how many
+// rows were left out. A collapsed view shows at most collapsedMaxLines rows,
+// so the formatter is told to stop one row past them rather than highlight
+// and style the whole diff only to drop most of it.
+func renderToolDiff(formatter *diffview.DiffView, expanded bool) (string, int) {
+	if expanded {
+		return formatter.String(), 0
+	}
+	formatted := formatter.Height(responseContextHeight + 1).String()
+	total := formatter.TotalLines()
+	maxLines := collapsedMaxLines(total)
+	if total <= maxLines {
+		return formatted, 0
+	}
+	lines := strings.SplitN(formatted, "\n", maxLines+1)
+	return strings.Join(lines[:min(maxLines, len(lines))], "\n"), total - maxLines
 }
 
 // formatTimeout converts timeout seconds to a duration string (e.g., "30s").
@@ -1274,20 +1319,12 @@ func toolOutputMultiEditDiffContent(sty *styles.Styles, file string, meta tools.
 		formatter = formatter.Split()
 	}
 
-	formatted := formatter.String()
-	lines := strings.Split(formatted, "\n")
-
-	// Truncate if needed.
-	maxLines := collapsedMaxLines(len(lines))
-	if expanded {
-		maxLines = len(lines)
-	}
-
-	if len(lines) > maxLines && !expanded {
+	formatted, hidden := renderToolDiff(formatter, expanded)
+	if hidden > 0 {
 		truncMsg := sty.Tool.DiffTruncation.
 			Width(bodyWidth).
-			Render(fmt.Sprintf(assistantMessageTruncateFormat, len(lines)-maxLines))
-		formatted = truncMsg + "\n" + strings.Join(lines[:maxLines], "\n")
+			Render(fmt.Sprintf(assistantMessageTruncateFormat, hidden))
+		formatted = truncMsg + "\n" + formatted
 	}
 
 	// Add failed edits note if any exist.

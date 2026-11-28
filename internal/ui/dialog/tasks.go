@@ -380,12 +380,12 @@ func (t *Tasks) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		confirmHeight = 1
 	}
 	heightOffset := sty.Dialog.Title.GetVerticalFrameSize() + titleContentHeight +
-		sty.Dialog.InputPrompt.GetVerticalFrameSize() + inputContentHeight +
+		sty.Dialog.InputPrompt.GetVerticalFrameSize() + 1 + // The input row.
 		confirmHeight +
 		sty.Dialog.HelpView.GetVerticalFrameSize() +
 		sty.Dialog.View.GetVerticalFrameSize()
 
-	t.input.SetWidth(dialogInputTextWidth(sty, t.input, innerWidth))
+	sizeDialogInput(sty, &t.input, innerWidth)
 	t.list.SetSize(innerWidth, max(0, height-heightOffset))
 
 	rc := NewRenderContext(sty, width)

@@ -3,7 +3,6 @@ package dialog
 import (
 	"image"
 	"maps"
-	"strings"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
@@ -12,7 +11,6 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	uv "github.com/charmbracelet/ultraviolet"
-	"github.com/charmbracelet/x/ansi"
 )
 
 // YesNo is an inline yes/no confirmation component. For open-ended
@@ -50,37 +48,34 @@ func NewYesNo(sty *styles.Styles, req question.Question) *YesNo {
 	}
 }
 
-// HandleKey processes a key press. Returns true when the user has
-// made a choice or dismissed the question.
-func (d *YesNo) HandleKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
+// HandleKey processes a key press. done reports the user made a
+// choice; handled reports the key was used.
+func (d *YesNo) HandleKey(msg tea.KeyPressMsg) (done, handled bool, cmd tea.Cmd) {
 	// Note editor takes priority when active.
 	if d.activeNoteKey != "" && d.noteEditor.Focused() {
 		cmd, handled := d.handleNoteKey(msg, d.keyClose, func() { d.closeNote(question.QuestionNoteKey) })
 		if handled {
-			return false, cmd
+			return false, true, cmd
 		}
 	}
 
 	switch {
-	case key.Matches(msg, CloseKey):
-		d.answer(question.Answer{QuestionID: d.Request.ID})
-		return true, nil
 	case key.Matches(msg, d.keyLeftRight):
 		d.selectedNo = !d.selectedNo
-		return false, nil
+		return false, true, nil
 	case key.Matches(msg, d.keyEnter):
 		d.answer(d.respond(!d.selectedNo))
-		return true, nil
+		return true, true, nil
 	case key.Matches(msg, d.keyYes):
 		d.answer(d.respond(true))
-		return true, nil
+		return true, true, nil
 	case key.Matches(msg, d.keyNo):
 		d.answer(d.respond(false))
-		return true, nil
+		return true, true, nil
 	case key.Matches(msg, d.keyNote):
-		return false, d.openNote(question.QuestionNoteKey)
+		return false, true, d.openNote(question.QuestionNoteKey)
 	}
-	return false, nil
+	return false, false, nil
 }
 
 func (d *YesNo) answer(resp question.Answer) {
@@ -99,7 +94,7 @@ func (d *YesNo) GetRequest() question.Question { return d.Request }
 // ShortHelp returns key bindings for the status bar help display.
 func (d *YesNo) ShortHelp() []key.Binding {
 	if d.activeNoteKey != "" && d.noteEditor.Focused() {
-		return []key.Binding{d.keyClose, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save note"))}
+		return []key.Binding{backKey, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save note"))}
 	}
 	return []key.Binding{d.keyLeftRight, d.keyEnter, d.keyYes, d.keyNo, d.keyNote}
 }
@@ -126,21 +121,10 @@ func (d *YesNo) Height(width int) int {
 	if w <= 0 {
 		w = choiceListMaxWidth
 	}
-	iconPrompt := questionIconPrompt(d.Styles, d.focused)
-	h := sectionHeight(d.Request.Text, w-lipgloss.Width(iconPrompt)) // question
-	h++                                                              // blank
+	h := lipgloss.Height(questionHeader(d.Styles, d.focused, d.Request.Text, w)) // question
+	h++                                                                          // blank
 	if d.Request.Description != "" {
-		r := common.MarkdownRenderer(d.Styles, w)
-		mu := common.LockMarkdownRenderer(r)
-		mu.Lock()
-		out, err := r.Render(d.Request.Description)
-		mu.Unlock()
-		if err == nil {
-			out = strings.TrimSuffix(out, "\n")
-			h += strings.Count(out, "\n") + 1
-		} else {
-			h += sectionHeight(d.Request.Description, w)
-		}
+		h += lipgloss.Height(questionDescription(d.Styles, d.Request.Description, w))
 		h++ // blank
 	}
 	h++ // buttons
@@ -148,9 +132,9 @@ func (d *YesNo) Height(width int) int {
 	if d.activeNoteKey != "" && d.noteEditor.Focused() {
 		h++ // blank separator before note editor
 		h += d.noteEditor.Height()
-	} else if len(d.notes) > 0 {
-		h++ // blank separator
-		h++ // saved note text (single line)
+	} else if nh := d.savedNoteHeight(question.QuestionNoteKey, w); nh > 0 {
+		h++     // blank separator
+		h += nh // saved note text, wrapped
 	}
 	h++ // trailing blank for bottom padding
 	return h
@@ -163,26 +147,14 @@ func (d *YesNo) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	y := area.Min.Y
 
 	// Draw question header.
-	iconPrompt := questionIconPrompt(d.Styles, d.focused)
-	qText := iconPrompt + d.Styles.Editor.QuestionUnselected.Render(
-		ansi.Wrap(d.Request.Text, area.Dx()-lipgloss.Width(iconPrompt), ""),
-	)
+	qText := questionHeader(d.Styles, d.focused, d.Request.Text, area.Dx())
 	y += drawStyledText(scr, image.Rect(area.Min.X, y, area.Max.X, area.Max.Y), qText)
 	y++ // blank
 
 	// Draw optional description.
 	if d.Request.Description != "" {
-		r := common.MarkdownRenderer(d.Styles, area.Dx())
-		mu := common.LockMarkdownRenderer(r)
-		mu.Lock()
-		desc, err := r.Render(d.Request.Description)
-		mu.Unlock()
-		if err == nil {
-			desc = strings.TrimSuffix(desc, "\n")
-			y += drawStyledText(scr, image.Rect(area.Min.X, y, area.Max.X, area.Max.Y), desc)
-		} else {
-			y += drawStyledText(scr, image.Rect(area.Min.X, y, area.Max.X, area.Max.Y), d.Request.Description)
-		}
+		desc := questionDescription(d.Styles, d.Request.Description, area.Dx())
+		y += drawStyledText(scr, image.Rect(area.Min.X, y, area.Max.X, area.Max.Y), desc)
 		y++ // blank
 	}
 

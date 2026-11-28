@@ -40,6 +40,7 @@ type ConfirmComponent struct {
 	focused      bool
 	lastWidth    int
 	scrollOffset int
+	scrollable   bool // last draw overflowed its area
 	compositor   *lipgloss.Compositor
 	hoverX       int
 	hoverY       int
@@ -68,52 +69,52 @@ func NewConfirmComponent(sty *styles.Styles, title, description string, labels [
 		keyYes:           key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "yes")),
 		keyNo:            key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "no")),
 		keyEnter:         key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "confirm")),
-		keyClose:         CloseKey,
+		keyClose:         backKey, // esc returns to the questions
 		keyUp:            key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑", "scroll")),
 		keyDown:          key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓", "scroll")),
 	}
 }
 
-// HandleKey processes input on the confirm tab. Returns true when
-// the user has confirmed submission. Tab/shift+tab are NOT handled
+// HandleKey processes input on the confirm tab. done reports the
+// user confirmed submission; handled reports the key was used. Tab/shift+tab are NOT handled
 // here; QuestionForm intercepts them for tab navigation.
-func (c *ConfirmComponent) HandleKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
+func (c *ConfirmComponent) HandleKey(msg tea.KeyPressMsg) (done, handled bool, cmd tea.Cmd) {
 	switch {
 	case key.Matches(msg, c.keyUp):
 		if c.scrollOffset > 0 {
 			c.scrollOffset--
 		}
-		return false, nil
+		return false, true, nil
 	case key.Matches(msg, c.keyDown):
 		c.scrollOffset++
-		return false, nil
+		return false, true, nil
 	case key.Matches(msg, c.keyLeft), key.Matches(msg, c.keyRight):
 		c.confirmYes = !c.confirmYes
-		return false, nil
+		return false, true, nil
 	case key.Matches(msg, c.keyYes):
 		c.confirmYes = true
-		return false, nil
+		return false, true, nil
 	case key.Matches(msg, c.keyNo):
 		c.confirmYes = false
-		return false, nil
+		return false, true, nil
 	case key.Matches(msg, c.keyEnter):
 		if c.confirmYes {
 			if c.OnConfirm != nil {
 				c.OnConfirm()
 			}
-			return true, nil
+			return true, true, nil
 		}
 		if c.OnReject != nil {
 			c.OnReject()
 		}
-		return false, nil
+		return false, true, nil
 	case key.Matches(msg, c.keyClose):
 		if c.OnReject != nil {
 			c.OnReject()
 		}
-		return false, nil
+		return false, true, nil
 	}
-	return false, nil
+	return false, false, nil
 }
 
 // Response returns an empty response. The confirm tab doesn't
@@ -124,7 +125,11 @@ func (c *ConfirmComponent) Response() question.Answer {
 
 // ShortHelp returns key bindings for the status bar.
 func (c *ConfirmComponent) ShortHelp() []key.Binding {
-	return []key.Binding{c.keyUp, c.keyLeft, c.keyYes, c.keyNo, c.keyEnter, c.keyClose}
+	bindings := []key.Binding{c.keyLeft, c.keyYes, c.keyNo, c.keyEnter, c.keyClose}
+	if c.scrollable {
+		bindings = append([]key.Binding{c.keyUp}, bindings...)
+	}
+	return bindings
 }
 
 // unansweredCount returns how many questions have no meaningful answer.
@@ -147,25 +152,14 @@ func (c *ConfirmComponent) Height(width int) int {
 	if w <= 0 {
 		w = choiceListMaxWidth
 	}
-	iconPrompt := questionIconPrompt(c.Styles, c.focused)
-	h := sectionHeight(c.Title, w-lipgloss.Width(iconPrompt)) // title
-	h++                                                       // blank
+	h := lipgloss.Height(questionHeader(c.Styles, c.focused, c.Title, w)) // title
+	h++                                                                   // blank
 	if c.Description != "" {
-		r := common.MarkdownRenderer(c.Styles, w)
-		mu := common.LockMarkdownRenderer(r)
-		mu.Lock()
-		out, err := r.Render(c.Description)
-		mu.Unlock()
-		if err == nil {
-			out = strings.TrimSuffix(out, "\n")
-			h += strings.Count(out, "\n") + 1
-		} else {
-			h += sectionHeight(c.Description, w)
-		}
+		h += lipgloss.Height(questionDescription(c.Styles, c.Description, w))
 		h++ // blank
 	}
-	h += len(c.QuestionLabels) // one bullet per question
-	h++                        // blank
+	h += len(c.summaryLines(w)) // wrapped answer bullets
+	h++                         // blank
 	if c.unansweredCount() > 0 {
 		h++ // warning line
 		h++ // blank after warning
@@ -187,42 +181,28 @@ func (c *ConfirmComponent) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	}
 	var lines []line
 
-	iconPrompt := questionIconPrompt(c.Styles, c.focused)
-	iconWidth := lipgloss.Width(iconPrompt)
-
-	// Title.
-	titleWrapped := ansi.Wrap(c.Title, area.Dx()-iconWidth, "")
-	for _, l := range strings.Split(titleWrapped, "\n") {
-		lines = append(lines, line{text: iconPrompt + c.Styles.Editor.QuestionUnselected.Render(l)})
+	// Title, wrapped with a hanging indent under the icon.
+	for _, l := range strings.Split(questionHeader(c.Styles, c.focused, c.Title, area.Dx()), "\n") {
+		lines = append(lines, line{text: l})
 	}
 	lines = append(lines, line{}) // blank
 
 	// Description.
 	if c.Description != "" {
-		r := common.MarkdownRenderer(c.Styles, area.Dx())
-		mu := common.LockMarkdownRenderer(r)
-		mu.Lock()
-		desc, err := r.Render(c.Description)
-		mu.Unlock()
-		if err == nil {
-			desc = strings.TrimSuffix(desc, "\n")
-			for _, l := range strings.Split(desc, "\n") {
-				lines = append(lines, line{text: l})
-			}
-		} else {
-			for _, l := range strings.Split(c.Description, "\n") {
-				lines = append(lines, line{text: l})
-			}
+		for _, l := range strings.Split(questionDescription(c.Styles, c.Description, area.Dx()), "\n") {
+			lines = append(lines, line{text: l})
 		}
 		lines = append(lines, line{}) // blank
 	}
 
-	// Answer summary bullets.
-	bulletStyle := c.Styles.Editor.QuestionUnselected
-	for i, label := range c.QuestionLabels {
-		summary := c.answerSummary(i)
-		bullet := bulletStyle.Render("• " + label + ": " + summary)
-		lines = append(lines, line{text: bullet})
+	// Answer summary bullets. Measure overflow at full width first,
+	// matching Height(), then rewrap narrower for the scrollbar.
+	summaryWidth := area.Dx()
+	if viewport > 0 && c.Height(area.Dx()) > viewport {
+		summaryWidth--
+	}
+	for _, l := range c.summaryLines(summaryWidth) {
+		lines = append(lines, line{text: l})
 	}
 	lines = append(lines, line{}) // blank
 
@@ -249,6 +229,7 @@ func (c *ConfirmComponent) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		{Text: "Not yet", Selected: !c.confirmYes, Padding: 3, UnderlineIndex: 0},
 	}
 	overflow := viewport > 0 && totalLines > viewport
+	c.scrollable = overflow
 
 	// Clamp scroll offset.
 	maxScroll := totalLines - viewport
@@ -335,6 +316,22 @@ func (c *ConfirmComponent) HandleMouseClick(x, y int) (bool, bool) {
 // when tabbing away from a question so the summary stays current.
 func (c *ConfirmComponent) UpdateAnswers(answers []*question.Answer) {
 	c.Answers = answers
+}
+
+// summaryLines renders one bullet per question, wrapped at width
+// with a hanging indent so every answer can be read before the user
+// confirms it.
+func (c *ConfirmComponent) summaryLines(width int) []string {
+	const bullet = "• "
+	style := c.Styles.Editor.QuestionUnselected
+	var out []string
+	for i, label := range c.QuestionLabels {
+		text := label + ": " + c.answerSummary(i)
+		for _, ln := range hangIndent(bullet, wrapLines(text, width-ansi.StringWidth(bullet))) {
+			out = append(out, style.Render(ln))
+		}
+	}
+	return out
 }
 
 // answerSummary returns a human-readable summary of an answer.

@@ -224,7 +224,7 @@ func (p *PlanHandoffInline) Height(width int) int {
 		return p.choiceLayout(width).height
 	}
 	iconPrompt := questionIconPrompt(p.com.Styles, p.focused)
-	return sectionHeight(planHandoffFeedbackPrompt, max(1, width-planHandoffIndent-lipgloss.Width(iconPrompt))) +
+	return len(wrapLines(planHandoffFeedbackPrompt, width-planHandoffIndent-lipgloss.Width(iconPrompt))) +
 		1 + p.editor.Height() + 1
 }
 
@@ -341,11 +341,7 @@ func (p *PlanHandoffInline) drawEditor(scr uv.Screen, area uv.Rectangle) *tea.Cu
 		)
 	}
 	var cursor *tea.Cursor
-	for row, line := range strings.Split(editorView, "\n") {
-		text := promptPrefix + line
-		if row > 0 {
-			text = strings.Repeat(" ", prefixWidth) + line
-		}
+	for row, text := range hangIndent(promptPrefix, strings.Split(editorView, "\n")) {
 		drawStyledText(scr, image.Rect(blockX, y+row, area.Max.X, y+row+1), text)
 		if editorCursor != nil && editorCursor.Y == row {
 			current := *editorCursor
@@ -391,7 +387,7 @@ func (p *PlanHandoffInline) SetFocused(focused bool) {
 // ShortHelp returns key bindings for the status bar.
 func (p *PlanHandoffInline) ShortHelp() []key.Binding {
 	if p.editing {
-		return []key.Binding{p.keyEnter, p.keyNewline, p.keyClose}
+		return []key.Binding{p.keyEnter, p.keyNewline, backKey}
 	}
 	return []key.Binding{p.keyLeftRight, p.keyEnter, p.keyCoding, p.keyYolo, p.keyNo}
 }
