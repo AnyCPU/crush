@@ -165,6 +165,9 @@ func (m *UI) updateSidebarScrollState() {
 			sections = append(sections, subAgentSection, "")
 		}
 	}
+	if m.backgroundJobs > 0 {
+		sections = append(sections, t.Resource.AdditionalText.Render(backgroundJobsLabel(m.backgroundJobs)+" running in background"), "")
+	}
 	sections = append(sections,
 		filesSection,
 		"",

@@ -214,6 +214,8 @@ type SubAgentReport struct {
 	// Reasoning is the effort in effect, for display; empty when the
 	// model has no effort levels.
 	Reasoning string `json:"reasoning,omitempty"`
+	// Job is the background shell ID when a finished job sent the report.
+	Job string `json:"job,omitempty"`
 }
 
 func (SubAgentReport) isPart() {}

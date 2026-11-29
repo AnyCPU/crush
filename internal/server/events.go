@@ -510,6 +510,7 @@ func messageToProto(m message.Message) proto.Message {
 				Detail:    v.Detail,
 				Model:     v.Model,
 				Reasoning: v.Reasoning,
+				Job:       v.Job,
 			})
 		}
 	}

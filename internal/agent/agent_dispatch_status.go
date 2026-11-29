@@ -225,7 +225,7 @@ func dispatchHistory(msgs []message.Message) dispatchRecords {
 				}, label)
 			}
 		}
-		for _, report := range msg.SubAgentReports() {
+		for _, report := range msg.DispatchReports() {
 			record, ok := records.byLabel[report.Label]
 			if !ok {
 				continue
@@ -275,7 +275,7 @@ func (c *coordinator) reconcileDispatches(ctx context.Context, agent SessionAgen
 			continue
 		}
 		runModel, runReasoning := record.runInfo()
-		c.recordDispatchReport(sessionID, message.SubAgentReport{
+		c.recordReport(sessionID, message.SubAgentReport{
 			Label:     label,
 			Output:    "Interrupted: Crush exited while this subagent was running. Its session is kept; agent_send resumes it with its work in context.",
 			Failed:    true,

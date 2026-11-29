@@ -418,6 +418,14 @@ func (w *ClientWorkspace) AgentQueuedPrompts(sessionID string) int {
 	return count
 }
 
+func (w *ClientWorkspace) AgentRunningBackgroundJobs(sessionID string) int {
+	count, err := w.client.GetAgentSessionRunningJobs(context.Background(), w.workspaceID(), sessionID)
+	if err != nil {
+		return 0
+	}
+	return count
+}
+
 func (w *ClientWorkspace) AgentQueuedPromptsList(sessionID string) []string {
 	prompts, err := w.client.GetAgentSessionQueuedPromptsList(context.Background(), w.workspaceID(), sessionID)
 	if err != nil {
@@ -1790,6 +1798,7 @@ func protoToMessage(m proto.Message) message.Message {
 				Detail:    v.Detail,
 				Model:     v.Model,
 				Reasoning: v.Reasoning,
+				Job:       v.Job,
 			})
 		}
 	}

@@ -467,7 +467,19 @@ func (f *QuestionForm) getQuestionText(idx int) string {
 func (f *QuestionForm) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	contentY := area.Min.Y
 
-	if f.showTabs {
+	chrome := f.tabChrome(area.Dy())
+	switch chrome {
+	case tabChromeCompact, tabChromeCompactTight:
+		f.drawCompactTabs(scr, area)
+		contentY = area.Min.Y + 1
+		if chrome == tabChromeCompact {
+			contentY++
+		}
+	case tabChromeNone:
+		f.compositor = nil
+	}
+
+	if chrome == tabChromeBordered {
 		const tabPadX = 1
 		tabHeight := 3
 
@@ -697,23 +709,93 @@ func (f *QuestionForm) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 
 		contentY = area.Min.Y + tabHeight + 1
-	} else {
-		f.compositor = nil
 	}
 
 	contentArea := image.Rect(area.Min.X, contentY, area.Max.X, area.Max.Y)
+	if contentArea.Dy() <= 0 || contentArea.Dx() <= 0 {
+		return nil
+	}
 
+	var cur *tea.Cursor
 	if f.isConfirmTab() {
-		return f.confirmComp.Draw(scr, contentArea)
+		cur = f.confirmComp.Draw(scr, contentArea)
+	} else if f.activeIdx < f.numQuestions {
+		cur = f.questions[f.activeIdx].Draw(scr, contentArea)
 	}
-	if f.activeIdx < f.numQuestions {
-		cur := f.questions[f.activeIdx].Draw(scr, contentArea)
-		if cur != nil {
-			cur.Y += contentY - area.Min.Y
+	if cur == nil {
+		return nil
+	}
+	// Question cursors are relative to the content area; the form's
+	// is relative to its own area, and only shown inside the content.
+	if cur.X < 0 || cur.X >= contentArea.Dx() || cur.Y < 0 || cur.Y >= contentArea.Dy() {
+		return nil
+	}
+	cur.Y += contentY - area.Min.Y
+	return cur
+}
+
+// tabChromeKind is how much tab bar a form draws above its content.
+type tabChromeKind int
+
+const (
+	// tabChromeNone draws no tab bar: a single question, or no room.
+	tabChromeNone tabChromeKind = iota
+	// tabChromeCompactTight draws the one-row label with no blank
+	// row below it.
+	tabChromeCompactTight
+	// tabChromeCompact draws the one-row label and a blank row.
+	tabChromeCompact
+	// tabChromeBordered draws the bordered tabs and a blank row.
+	tabChromeBordered
+)
+
+// formContentMinHeight is the content height a tabbed form keeps
+// before its tab bar may take any more rows.
+const formContentMinHeight = 3
+
+// tabChrome picks the tab bar that fits above the content at the given
+// height. Content keeps formContentMinHeight rows first; the bordered
+// tabs fold into a one-row label, then that label loses its blank row.
+// A tab border is never drawn in part.
+func (f *QuestionForm) tabChrome(height int) tabChromeKind {
+	switch {
+	case !f.showTabs || height < 2:
+		return tabChromeNone
+	case height >= 4+formContentMinHeight:
+		return tabChromeBordered
+	case height >= 2+formContentMinHeight:
+		return tabChromeCompact
+	default:
+		return tabChromeCompactTight
+	}
+}
+
+// drawCompactTabs draws the active tab as a one-row "label · n/m" line
+// followed by a rule, for forms too short for the bordered tabs.
+func (f *QuestionForm) drawCompactTabs(scr uv.Screen, area uv.Rectangle) {
+	f.compositor = nil
+	if len(f.labels) == 0 || area.Dx() <= 0 {
+		return
+	}
+	counter := fmt.Sprintf(" · %d/%d", f.activeIdx+1, len(f.labels))
+	label := f.labels[f.activeIdx]
+	labelBudget := max(1, area.Dx()-ansi.StringWidth(counter))
+	combined := ansi.Truncate(ansi.Truncate(label, labelBudget, "…")+counter, area.Dx(), "…")
+
+	textStyle := f.Styles.Tab.ActiveStyle
+	lineSide := f.Styles.Tab.InactiveBorder.Bottom
+	if !f.focused {
+		lineSide = f.Styles.Tab.InactiveBorderBlurred.Bottom
+	}
+	row := image.Rect(area.Min.X, area.Min.Y, area.Max.X, area.Min.Y+1)
+	uv.NewStyledString(textStyle.Styled(combined)).Draw(scr, row)
+	for lx := area.Min.X + ansi.StringWidth(combined) + 1; lx < area.Max.X; lx++ {
+		c := uv.NewCell(scr.WidthMethod(), lineSide.Content)
+		if c != nil {
+			c.Style = lineSide.Style
 		}
-		return cur
+		scr.SetCell(lx, area.Min.Y, c)
 	}
-	return nil
 }
 
 // HeightChanged reports whether any component's height changed.

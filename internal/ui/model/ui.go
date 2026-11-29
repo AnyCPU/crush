@@ -511,7 +511,10 @@ type UI struct {
 	// runs this client did not start.
 	probedSession     string
 	probedSessionBusy bool
-	pillsView         string
+	// backgroundJobs is how many background shells the agent had running
+	// for probedSession as of the last busy probe.
+	backgroundJobs int
+	pillsView      string
 
 	// todoIsSpinning animates the in-progress todo icon in the pills. Its
 	// frame is derived from the shared animation clock; lastTodoSpinnerFrame
@@ -2200,8 +2203,8 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 		// the user speaking, so it does not move the last-user mark. It
 		// does end the dispatch item's spinner, since the report landing
 		// is the only signal that the subagent finished.
-		if reports := msg.SubAgentReports(); len(reports) > 0 {
-			for _, report := range reports {
+		if msg.HasSubAgentReport() {
+			for _, report := range msg.DispatchReports() {
 				if cmd := m.markDispatchReported(report, time.Unix(msg.CreatedAt, 0)); cmd != nil {
 					cmds = append(cmds, cmd)
 				}
@@ -4072,6 +4075,7 @@ func (m *UI) drawHeader(scr uv.Screen, area uv.Rectangle) {
 		m.hyperCredits,
 		m.gitBranchLabel(),
 		m.subAgentsRunning,
+		m.backgroundJobs,
 	)
 }
 
@@ -4223,12 +4227,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 
 		if m.activeInline != nil {
-			if cur := m.inlineCursor; cur != nil {
-				cur.X++                        // Adjust for app margins
-				cur.Y += m.layout.editor.Min.Y // Inline editor draws from area top
-				return cur
-			}
-			return nil
+			return m.inlineEditorCursor()
 		}
 
 		if m.textarea.Focused() {
@@ -4239,6 +4238,24 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 	}
 	return nil
+}
+
+// inlineEditorCursor places the cursor the active inline editor drew
+// on screen, or returns nil when it falls outside the editor area, so a
+// squeezed editor never shows its cursor on the help line or off screen.
+func (m *UI) inlineEditorCursor() *tea.Cursor {
+	cur := m.inlineCursor
+	if cur == nil {
+		return nil
+	}
+	editor := m.layout.editor
+	if cur.X < 0 || cur.X >= editor.Dx() || cur.Y < 0 || cur.Y >= editor.Dy() {
+		return nil
+	}
+	placed := *cur
+	placed.X++               // Adjust for app margins
+	placed.Y += editor.Min.Y // Inline editor draws from area top
+	return &placed
 }
 
 // mouseMode determines the Bubble Tea mouse reporting mode to request for
@@ -4973,12 +4990,20 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		// editor
 		// ------
 		// help
+		// The blank row above the header is the first thing a short
+		// terminal gives up, before any landing content. The model info
+		// is usually two rows; layout must not render it to find out.
+		mainRows := appRect.Dy() - landingHeaderHeight - editorHeight
+		if appRect.Min.Y > area.Min.Y && mainRows < landingFullHeight(2) {
+			appRect.Min.Y--
+		}
 		var headerRect, mainRect image.Rectangle
 		layout.Vertical(
 			layout.Len(landingHeaderHeight),
 			layout.Fill(1),
 		).Split(appRect).Assign(&headerRect, &mainRect)
 		var editorRect image.Rectangle
+		editorHeight := m.fitInlineEditorHeight(editorHeight, mainRect.Dy(), 0)
 		layout.Vertical(
 			layout.Len(mainRect.Dy()-editorHeight),
 			layout.Fill(1),
@@ -5018,6 +5043,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			// Add one line gap between header and main content
 			mainRect.Min.Y += 1
 			var editorRect image.Rectangle
+			editorHeight := m.fitInlineEditorHeight(editorHeight, mainRect.Dy(), inlineChatReserve)
 			layout.Vertical(
 				layout.Len(mainRect.Dy()-editorHeight),
 				layout.Fill(1),
@@ -5037,8 +5063,9 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			} else {
 				uiLayout.main = mainRect
 			}
-			// Add bottom margin to main
-			uiLayout.main.Max.Y -= 1
+			// Add bottom margin to main, without inverting a main pane
+			// the editor already squeezed to nothing.
+			uiLayout.main.Max.Y = max(uiLayout.main.Min.Y, uiLayout.main.Max.Y-1)
 			uiLayout.editor = editorRect
 		} else {
 			// Layout
@@ -5060,6 +5087,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			// Add padding left
 			sideRect.Min.X += 1
 			var editorRect image.Rectangle
+			editorHeight := m.fitInlineEditorHeight(editorHeight, mainRect.Dy(), inlineChatReserve)
 			layout.Vertical(
 				layout.Len(mainRect.Dy()-editorHeight),
 				layout.Fill(1),
@@ -5079,13 +5107,38 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			} else {
 				uiLayout.main = mainRect
 			}
-			// Add bottom margin to main
-			uiLayout.main.Max.Y -= 1
+			// Add bottom margin to main, without inverting a main pane
+			// the editor already squeezed to nothing.
+			uiLayout.main.Max.Y = max(uiLayout.main.Min.Y, uiLayout.main.Max.Y-1)
 			uiLayout.editor = editorRect
 		}
 	}
 
 	return uiLayout
+}
+
+const (
+	// inlineChatReserve is the height kept for the chat above an inline
+	// editor: two rows of messages plus the chat's bottom margin.
+	inlineChatReserve = 3
+	// inlineEditorMinHeight is the height an inline editor keeps before
+	// it gives up rows to the chat reserve, so a question stays usable
+	// on a very short terminal.
+	inlineEditorMinHeight = 3
+)
+
+// fitInlineEditorHeight caps the height of an active inline editor so it
+// never claims more than the space it shares with the pane above it. The
+// pane keeps reserve rows while the editor still has inlineEditorMinHeight;
+// below that the editor wins, but never more than avail. The textarea is
+// sized by its own limits and passes through unchanged.
+func (m *UI) fitInlineEditorHeight(editorHeight, avail, reserve int) int {
+	if m.activeInline == nil {
+		return editorHeight
+	}
+	avail = max(0, avail)
+	limit := max(avail-reserve, min(avail, inlineEditorMinHeight))
+	return max(0, min(editorHeight, limit))
 }
 
 // uiLayout defines the positioning of UI elements.
@@ -7009,21 +7062,16 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	height := area.Dy() - s.CompactDetails.View.GetVerticalFrameSize()
 
 	title := s.CompactDetails.Title.Width(width).MaxHeight(2).Render(m.session.Title)
-	blocks := []string{
-		title,
-		"",
-		m.modelInfo(width),
-		"",
-	}
-
-	detailsHeader := lipgloss.JoinVertical(
-		lipgloss.Left,
-		blocks...,
-	)
-
 	version := s.CompactDetails.Version.Width(width).AlignHorizontal(lipgloss.Right).Render(version.Version)
 
+	// Spacers go first when the terminal is short, so the sections keep
+	// as many rows as possible.
+	detailsHeader := lipgloss.JoinVertical(lipgloss.Left, title, "", m.modelInfo(width), "")
 	remainingHeight := height - lipgloss.Height(detailsHeader) - lipgloss.Height(version)
+	if remainingHeight < 3 {
+		detailsHeader = lipgloss.JoinVertical(lipgloss.Left, title, m.modelInfo(width))
+		remainingHeight = height - lipgloss.Height(detailsHeader) - lipgloss.Height(version)
+	}
 
 	const maxSectionWidth = 50
 	// Subagents take the leading column when any exist, since a running
@@ -7034,30 +7082,30 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 		columns++
 	}
 	sectionWidth := max(1, min(maxSectionWidth, (width-(columns-1))/columns)) // one space between columns
-	maxItemsPerSection := max(0, remainingHeight-3)                           // Account for section title and spacing
+	maxItemsPerSection := remainingHeight - 2                                 // Account for section title and spacing
 
-	lspSection := m.lspInfo(sectionWidth, maxItemsPerSection, false)
-	mcpSection := m.mcpInfo(sectionWidth, maxItemsPerSection, false)
-	skillsSection := m.skillsInfo(sectionWidth, maxItemsPerSection, false)
-	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
-	sections := lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", lspSection, " ", mcpSection, " ", skillsSection)
-	if len(subAgents) > 0 {
-		// Compact details keeps the single agent line; the full model and
-		// usage block belongs to the right sidebar.
-		sections = lipgloss.JoinHorizontal(lipgloss.Top, m.subAgentsInfo(subAgents, sectionWidth, maxItemsPerSection, false), " ", sections)
+	var sections string
+	if maxItemsPerSection >= 1 {
+		lspSection := m.lspInfo(sectionWidth, maxItemsPerSection, false)
+		mcpSection := m.mcpInfo(sectionWidth, maxItemsPerSection, false)
+		skillsSection := m.skillsInfo(sectionWidth, maxItemsPerSection, false)
+		filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
+		sections = lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", lspSection, " ", mcpSection, " ", skillsSection)
+		if len(subAgents) > 0 {
+			// Compact details keeps the single agent line; the full model
+			// and usage block belongs to the right sidebar.
+			sections = lipgloss.JoinHorizontal(lipgloss.Top, m.subAgentsInfo(subAgents, sectionWidth, maxItemsPerSection, false), " ", sections)
+		}
+		sections = lipgloss.NewStyle().MaxWidth(width).MaxHeight(remainingHeight).Render(sections)
 	}
-	sections = lipgloss.NewStyle().MaxWidth(width).MaxHeight(max(0, remainingHeight)).Render(sections)
+	body := []string{detailsHeader, version}
+	if sections != "" {
+		body = []string{detailsHeader, sections, version}
+	}
 	uv.NewStyledString(
 		s.CompactDetails.View.
 			Width(area.Dx()).
-			Render(
-				lipgloss.JoinVertical(
-					lipgloss.Left,
-					detailsHeader,
-					sections,
-					version,
-				),
-			),
+			Render(lipgloss.JoinVertical(lipgloss.Left, body...)),
 	).Draw(scr, area)
 }
 

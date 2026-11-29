@@ -205,9 +205,10 @@ const (
 	SubAgentReportInterrupted SubAgentReportState = "interrupted"
 )
 
-// SubAgentReport stores the result a detached subagent reported back, as a
-// distinct content part so the UI can render it as a subagent result rather
-// than as something the user typed.
+// SubAgentReport stores the result a detached subagent or a finished
+// background job reported back, as a distinct content part so the UI can
+// render it as a report rather than as something the user typed. A set Job
+// marks a job's report.
 type SubAgentReport struct {
 	Label  string `json:"label"`
 	Output string `json:"output"`
@@ -225,9 +226,16 @@ type SubAgentReport struct {
 	// Reasoning is the effort in effect, for display; empty when the
 	// model has no effort levels.
 	Reasoning string `json:"reasoning,omitempty"`
+	// Job is the ID of the background shell this reports on, set when the
+	// report comes from a finished background job rather than a subagent.
+	Job string `json:"job,omitempty"`
 }
 
 func (SubAgentReport) isPart() {}
+
+// IsJob reports whether a finished background job sent the report, as
+// opposed to a subagent.
+func (r SubAgentReport) IsJob() bool { return r.Job != "" }
 
 // ReportState returns the outcome the report records. Old reports, which
 // predate State, fall back to Failed.
@@ -241,13 +249,23 @@ func (r SubAgentReport) ReportState() SubAgentReportState {
 	return SubAgentReportFinished
 }
 
+const (
+	subAgentReportTag = "subagent-report"
+	jobReportTag      = "job-report"
+)
+
 // PromptText is the report as the model reads it.
 func (r SubAgentReport) PromptText() string {
+	tag := subAgentReportTag
+	if r.IsJob() {
+		tag = jobReportTag
+	}
 	var b strings.Builder
-	b.WriteString("<subagent-report")
+	b.WriteString("<" + tag)
 	for _, attr := range [...]struct {
 		key, value string
 	}{
+		{"id", r.Job},
 		{"label", r.Label},
 		{"run", r.RunID},
 		{"state", string(r.State)},
@@ -262,18 +280,26 @@ func (r SubAgentReport) PromptText() string {
 	}
 	b.WriteString(">\n")
 	b.WriteString(r.Output)
-	b.WriteString("\n</subagent-report>")
+	b.WriteString("\n</" + tag + ">")
 	return b.String()
 }
 
 // ParseSubAgentReportPrompt recovers a report from its PromptText, for
 // places such as the prompt queue that only carry the text.
 func ParseSubAgentReportPrompt(prompt string) (SubAgentReport, bool) {
-	const (
-		prefix = "<subagent-report"
-		suffix = "\n</subagent-report>"
-	)
-	rest, ok := strings.CutPrefix(prompt, prefix)
+	if report, ok := parseReportTag(prompt, jobReportTag); ok && report.IsJob() {
+		return report, true
+	}
+	if report, ok := parseReportTag(prompt, subAgentReportTag); ok && !report.IsJob() {
+		return report, true
+	}
+	return SubAgentReport{}, false
+}
+
+// parseReportTag parses `<tag k1="v1" k2="v2">\nbody\n</tag>`, the shape
+// PromptText writes.
+func parseReportTag(prompt, tag string) (SubAgentReport, bool) {
+	rest, ok := strings.CutPrefix(prompt, "<"+tag)
 	if !ok {
 		return SubAgentReport{}, false
 	}
@@ -281,7 +307,7 @@ func ParseSubAgentReportPrompt(prompt string) (SubAgentReport, bool) {
 	if !ok {
 		return SubAgentReport{}, false
 	}
-	output, ok = strings.CutSuffix(output, suffix)
+	output, ok = strings.CutSuffix(output, "\n</"+tag+">")
 	if !ok {
 		return SubAgentReport{}, false
 	}
@@ -293,9 +319,9 @@ func ParseSubAgentReportPrompt(prompt string) (SubAgentReport, bool) {
 	return report, true
 }
 
-// parseSubAgentReportAttrs reads the key="value" pairs on an opening
-// subagent-report tag. Unknown attributes are ignored, so a newer writer
-// still yields a usable report.
+// parseSubAgentReportAttrs reads the key="value" pairs on an opening report
+// tag. Unknown attributes are ignored, so a newer writer still yields a
+// usable report.
 func parseSubAgentReportAttrs(header string) (SubAgentReport, bool) {
 	var report SubAgentReport
 	for {
@@ -312,6 +338,8 @@ func parseSubAgentReportAttrs(header string) (SubAgentReport, bool) {
 			return SubAgentReport{}, false
 		}
 		switch key {
+		case "id":
+			report.Job = value
 		case "label":
 			report.Label = value
 		case "run":
@@ -361,6 +389,18 @@ func (m *Message) SubAgentReports() []SubAgentReport {
 	var reports []SubAgentReport
 	for _, part := range m.Parts {
 		if r, ok := part.(SubAgentReport); ok {
+			reports = append(reports, r)
+		}
+	}
+	return reports
+}
+
+// DispatchReports returns the message's subagent reports, leaving out the
+// ones background jobs sent, for code that tracks dispatched subagents.
+func (m *Message) DispatchReports() []SubAgentReport {
+	var reports []SubAgentReport
+	for _, r := range m.SubAgentReports() {
+		if !r.IsJob() {
 			reports = append(reports, r)
 		}
 	}
@@ -776,7 +816,7 @@ func (m *Message) ToAIMessage() []fantasy.Message {
 			})
 		}
 		text = m.Content().Context + PromptWithTextAttachments(text, textAttachments)
-		// Include subagent reports as context for the agent. The part
+		// Include subagent and job reports as context for the agent. The part
 		// carries the label and body separately so the UI can render
 		// them; the model sees them as one tagged block.
 		for _, r := range m.SubAgentReports() {

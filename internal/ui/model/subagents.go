@@ -610,7 +610,7 @@ func (m *UI) subAgentsInfo(statuses []subAgentView, width, maxItems int, isSecti
 	}
 
 	t := m.com.Styles
-	title := t.Resource.Heading.Render("Subagents")
+	title := t.Resource.Heading.Render(ansi.Truncate("Subagents", width, "…"))
 	if isSection {
 		title = m.subAgentsHeader("▾", countRunning(statuses), len(statuses), width)
 		if title == "" {
@@ -622,7 +622,7 @@ func (m *UI) subAgentsInfo(statuses []subAgentView, width, maxItems int, isSecti
 	for _, status := range statuses {
 		rows = append(rows, m.subAgentRow(status, width, isSection))
 	}
-	rows = truncateRows(rows, maxItems, t.Resource.AdditionalText)
+	rows = truncateRows(rows, maxItems, width, t.Resource.AdditionalText)
 
 	return lipgloss.NewStyle().Width(width).Render(fmt.Sprintf(
 		"%s\n\n%s", title, lipgloss.JoinVertical(lipgloss.Left, rows...),

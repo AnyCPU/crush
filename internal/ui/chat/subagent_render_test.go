@@ -263,3 +263,22 @@ func TestSubagentReportRenderCache(t *testing.T) {
 	require.Greater(t, strings.Count(expanded, "\n"), strings.Count(blurred, "\n"))
 	require.Contains(t, ansi.Strip(expanded), "line 39 of the report")
 }
+
+// A job report names the job rather than a subagent, and shows its output
+// as the shell printed it rather than as markdown.
+func TestJobReportRendersPlainOutput(t *testing.T) {
+	t.Parallel()
+	sty := styles.CharmtonePantera()
+	report := message.SubAgentReport{Job: "07A", Label: "build-it now", Output: "Command: make\nExit code 2\n\n# not a heading"}
+	items := ExtractMessageItems(&sty, &message.Message{Role: message.User, Parts: []message.ContentPart{report}}, nil, "")
+	require.Len(t, items, 1)
+	require.IsType(t, &JobReportItem{}, items[0])
+	lines := renderPlain(t, items[0])
+	require.Contains(t, lines[0], "Job Report")
+	require.Contains(t, lines[0], "build-it now", "the label is not split into a subagent name")
+	require.Contains(t, strings.Join(lines, "\n"), "# not a heading")
+
+	title := ansi.Strip(ReportTitle(&sty, report))
+	require.Contains(t, title, "Job Report")
+	require.Contains(t, title, "build-it now")
+}

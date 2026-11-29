@@ -77,6 +77,25 @@ func TestShortHelpLineAlwaysMarksDroppedHints(t *testing.T) {
 	require.Empty(t, shortHelpLine(&h, bindings, 0))
 }
 
+// TestShortHelpLineKeepsEsc verifies a truncated help line keeps esc
+// rather than dropping it to make room for the ellipsis.
+func TestShortHelpLineKeepsEsc(t *testing.T) {
+	t.Parallel()
+	h := help.New()
+	bindings := []key.Binding{
+		key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "confirm")),
+		escKey("exit"),
+		upDownKey("choose"),
+	}
+	exact := "enter confirm • esc exit"
+	require.Equal(t, exact, ansi.Strip(shortHelpLine(&h, bindings, ansi.StringWidth(exact))))
+	require.Equal(t, exact+" …", ansi.Strip(shortHelpLine(&h, bindings, ansi.StringWidth(exact)+2)))
+
+	// One cell too narrow for both: esc goes first rather than being lost.
+	got := ansi.Strip(shortHelpLine(&h, bindings, ansi.StringWidth(exact)-1))
+	require.True(t, strings.HasPrefix(got, "esc exit"), "got %q", got)
+}
+
 // TestRenderContextChromeHeight verifies ChromeHeight leaves exactly the
 // room a body of any height needs to fill the rendered dialog.
 func TestRenderContextChromeHeight(t *testing.T) {
@@ -99,14 +118,21 @@ func TestRenderContextChromeHeight(t *testing.T) {
 }
 
 // TestRenderPickerListNoRoom verifies a picker list with no room for rows
-// renders nothing, and that the empty state spans the list width.
+// renders nothing, that a single row left is spent on a list row rather
+// than on the list's bottom margin, and that the empty state spans the
+// list width.
 func TestRenderPickerListNoRoom(t *testing.T) {
 	t.Parallel()
 	com := newPickerTestCommon()
 	l := list.NewFilterableList()
-	view, _, h := renderPickerList(com.Styles, l, 40, 1, true, "Nothing.", nil)
+	view, _, h := renderPickerList(com.Styles, l, 40, 0, true, "Nothing.", nil)
 	require.Empty(t, view)
 	require.Zero(t, h)
+
+	view, _, h = renderPickerList(com.Styles, l, 40, 1, true, "Nothing.", nil)
+	require.Equal(t, 1, h)
+	require.Equal(t, 1, lipgloss.Height(view))
+	require.Contains(t, view, "Nothing.")
 
 	view, w, h := renderPickerList(com.Styles, l, 40, 5, true, "Nothing.", nil)
 	require.Equal(t, 40, w)
