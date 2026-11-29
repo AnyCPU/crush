@@ -7,6 +7,7 @@ import (
 
 	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/message"
+	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
@@ -155,8 +156,8 @@ func TestAgentStatusRowsKeepUsageAtNarrowWidths(t *testing.T) {
 func TestAgentStateIconStoppedIsNotAnError(t *testing.T) {
 	t.Parallel()
 	sty := styles.CharmtonePantera()
-	require.Equal(t, toolIcon(&sty, ToolStatusCanceled), agentStateIcon(&sty, "stopped"))
-	require.Equal(t, toolIcon(&sty, ToolStatusError), agentStateIcon(&sty, "failed"))
+	require.Equal(t, toolIcon(&sty, ToolStatusCanceled), common.AgentStateIcon(&sty, "stopped"))
+	require.Equal(t, toolIcon(&sty, ToolStatusError), common.AgentStateIcon(&sty, "failed"))
 }
 
 // Markdown output ends with its last line of text, not a painted blank line.

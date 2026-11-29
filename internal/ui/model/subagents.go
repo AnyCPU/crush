@@ -103,12 +103,11 @@ type taskEntry struct {
 // change; readers rebuild only when it moved, so a token stream never costs a
 // transcript scan.
 type taskIndex struct {
-	entries        map[string]taskEntry
-	byChildSession map[string]string
-	inFlight       map[string]bool
-	revision       uint64
-	built          uint64
-	synced         uint64
+	entries  map[string]taskEntry
+	inFlight map[string]bool
+	revision uint64
+	built    uint64
+	synced   uint64
 }
 
 // bump marks the index stale without touching its contents.
@@ -116,7 +115,6 @@ func (i *taskIndex) bump() { i.revision++ }
 
 func (i *taskIndex) reset() {
 	i.entries = nil
-	i.byChildSession = nil
 	i.inFlight = nil
 	i.built = 0
 	i.revision++
@@ -159,7 +157,6 @@ func (m *UI) ensureTaskIndex() {
 		return
 	}
 	entries := make(map[string]taskEntry, m.chat.Len())
-	byChild := make(map[string]string)
 	for i := range m.chat.Len() {
 		item, ok := m.chat.MessageItemAt(i).(chat.DispatchItem)
 		if !ok {
@@ -169,14 +166,9 @@ func (m *UI) ensureTaskIndex() {
 		if !ok {
 			continue
 		}
-		childID := m.childSessionID(item)
-		entries[status.Label] = taskEntry{DispatchStatus: status, ChildSessionID: childID}
-		if childID != "" {
-			byChild[childID] = status.Label
-		}
+		entries[status.Label] = taskEntry{DispatchStatus: status, ChildSessionID: m.childSessionID(item)}
 	}
 	m.tasks.entries = entries
-	m.tasks.byChildSession = byChild
 	m.tasks.built = m.tasks.revision
 }
 
@@ -252,9 +244,8 @@ func (m *UI) fetchTaskUsage(childIDs []string) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// taskSnapshot converts the index into the shared display type.
-func (m *UI) taskSnapshot() []common.AgentTask {
-	views := m.taskViews()
+// taskSnapshot converts task views into the shared display type.
+func taskSnapshot(views []subAgentView) []common.AgentTask {
 	tasks := make([]common.AgentTask, len(views))
 	for i, view := range views {
 		state := agent.SubagentStateForReport(view.State)
@@ -287,7 +278,6 @@ func (m *UI) taskSnapshot() []common.AgentTask {
 			HasUsage:       view.HasUsage,
 			Running:        view.Running,
 			Acked:          view.Acked,
-			Stopping:       view.Stopping,
 		}
 	}
 	return tasks
@@ -295,7 +285,7 @@ func (m *UI) taskSnapshot() []common.AgentTask {
 
 // taskUsageIDs returns the dialog's visible and selected child sessions plus
 // a short lookahead, so scrolling stays cheap.
-func (m *UI) taskUsageIDs(d *dialog.Tasks) []string {
+func taskUsageIDs(d *dialog.Tasks, views []subAgentView) []string {
 	ids := d.VisibleTaskIDs()
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -303,7 +293,7 @@ func (m *UI) taskUsageIDs(d *dialog.Tasks) []string {
 	}
 	const lookahead = 3
 	extra := 0
-	for _, view := range m.taskViews() {
+	for _, view := range views {
 		if extra == lookahead {
 			break
 		}
@@ -327,12 +317,13 @@ func (m *UI) syncTasksDialog() tea.Cmd {
 	if !ok || m.tasks.synced == m.tasks.revision {
 		return nil
 	}
-	changed := d.SetTasks(m.taskSnapshot(), time.Now())
+	views := m.taskViews()
+	changed := d.SetTasks(taskSnapshot(views), time.Now())
 	m.tasks.synced = m.tasks.revision
 	if !changed {
 		return nil
 	}
-	return m.fetchTaskUsage(m.taskUsageIDs(d))
+	return m.fetchTaskUsage(taskUsageIDs(d, views))
 }
 
 // resetChildSessions drops every cached child usage and invalidates fetches

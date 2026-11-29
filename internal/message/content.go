@@ -329,24 +329,21 @@ func parseSubAgentReportAttrs(header string) (SubAgentReport, bool) {
 	}
 }
 
-// cutGoQuoted cuts one Go-quoted string literal from the front of s.
+// cutGoQuoted cuts one double-quoted Go string literal from the front of s.
+// Raw and rune literals are rejected, since the writer never emits them.
 func cutGoQuoted(s string) (value, rest string, ok bool) {
 	if s == "" || s[0] != '"' {
 		return "", s, false
 	}
-	for i := 1; i < len(s); i++ {
-		switch s[i] {
-		case '\\':
-			i++
-		case '"':
-			value, err := strconv.Unquote(s[:i+1])
-			if err != nil {
-				return "", s, false
-			}
-			return value, s[i+1:], true
-		}
+	quoted, err := strconv.QuotedPrefix(s)
+	if err != nil {
+		return "", s, false
 	}
-	return "", s, false
+	value, err = strconv.Unquote(quoted)
+	if err != nil {
+		return "", s, false
+	}
+	return value, s[len(quoted):], true
 }
 
 // HasSubAgentReport reports whether the message contains any SubAgentReport parts.

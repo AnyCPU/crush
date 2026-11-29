@@ -158,8 +158,9 @@ func SubAgentInfoBlock(t *styles.Styles, info SubAgentInfo, width int) string {
 		)
 		if detail != "-" {
 			if ansi.StringWidth("  "+detail) > width {
-				// Preserve cost before truncation can hide it.
-				detail = formatSubAgentUsageNoPercentage(info.ContextUsed, info.Cost)
+				// Preserve cost before truncation can hide it: a zero
+				// context window drops the percentage first.
+				detail = FormatSubAgentUsage(info.ContextUsed, 0, info.Cost, false, false)
 			}
 			if info.Cost > 0 && ansi.StringWidth("  "+detail) > width {
 				detail = FormatSubAgentCost(info.Cost)
@@ -208,17 +209,6 @@ func FormatSubAgentCost(cost float64) string {
 // zero placeholders into a single "-".
 func FormatSubAgentUsage(tokens, contextWindow int64, cost float64, estimated, compacted bool) string {
 	contextText := FormatSubAgentContext(tokens, contextWindow, estimated, compacted)
-	costText := FormatSubAgentCost(cost)
-	if contextText == "-" && costText == "-" {
-		return "-"
-	}
-	return contextText + " " + costText
-}
-
-// This narrow-width fallback keeps raw tokens and cost, dropping the least
-// important percentage first.
-func formatSubAgentUsageNoPercentage(tokens int64, cost float64) string {
-	contextText := FormatSubAgentTokens(tokens)
 	costText := FormatSubAgentCost(cost)
 	if contextText == "-" && costText == "-" {
 		return "-"

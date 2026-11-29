@@ -280,12 +280,11 @@ func TestTaskSnapshotCarriesStopping(t *testing.T) {
 	u.tasks.bump()
 
 	var found bool
-	for _, task := range u.taskSnapshot() {
+	for _, task := range taskSnapshot(u.taskViews()) {
 		if task.RunID != "r1" {
 			continue
 		}
 		found = true
-		require.True(t, task.Stopping)
 		require.True(t, task.Running, "a stopping task is still active")
 		require.True(t, task.Acked)
 		require.Equal(t, agent.SubagentStopping, task.State)

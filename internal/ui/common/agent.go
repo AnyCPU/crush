@@ -17,13 +17,15 @@ type AgentTask struct {
 	Label          string
 	RunID          string
 	ChildSessionID string
-	State          agent.SubagentState
-	Detail         string
-	Task           string
-	Access         string
-	ToolCalls      int
-	Started        time.Time
-	Finished       time.Time
+	// State is the row's final state: a live run is already Running or
+	// Stopping here, so renderers never re-derive it.
+	State     agent.SubagentState
+	Detail    string
+	Task      string
+	Access    string
+	ToolCalls int
+	Started   time.Time
+	Finished  time.Time
 	// Timing overrides the computed timing, for a backend that already
 	// resolved it.
 	Timing string
@@ -44,8 +46,6 @@ type AgentTask struct {
 	// Acked reports that the backend acknowledged the start. Only an
 	// acknowledged run can be stopped.
 	Acked bool
-	// Stopping reports an accepted stop request still awaiting its report.
-	Stopping bool
 }
 
 // AgentStateIcon returns the icon for a subagent state.
@@ -85,11 +85,7 @@ func AgentTiming(task AgentTask, now time.Time) string {
 	if task.Timing != "" {
 		return task.Timing
 	}
-	state := task.State
-	if task.Running {
-		state = agent.SubagentRunning
-	}
-	return agent.DispatchTiming(state, task.Started, task.Finished, now)
+	return agent.DispatchTiming(task.State, task.Started, task.Finished, now)
 }
 
 // AgentTaskRow draws one task as an aligned two-line row: state and money
@@ -97,12 +93,6 @@ func AgentTiming(task AgentTask, now time.Time) string {
 // truncate them all.
 func AgentTaskRow(sty *styles.Styles, task AgentTask, width, nameWidth int, now time.Time) string {
 	state := string(task.State)
-	switch {
-	case task.Stopping:
-		state = string(agent.SubagentStopping)
-	case task.Running:
-		state = string(agent.SubagentRunning)
-	}
 	if task.Detail != "" {
 		state += " (" + task.Detail + ")"
 	}
@@ -114,10 +104,8 @@ func AgentTaskRow(sty *styles.Styles, task AgentTask, width, nameWidth int, now 
 	if AgentAccess(task.Access) == "write" {
 		headFacts = append(headFacts, "can write")
 	}
-	if task.HasUsage {
-		headFacts = append(headFacts, FormatSubAgentCost(task.Cost))
-	} else if task.Cost > 0 {
-		// Old metadata predates HasUsage but still carries cost.
+	// Old metadata predates HasUsage but still carries cost.
+	if task.HasUsage || task.Cost > 0 {
 		headFacts = append(headFacts, FormatSubAgentCost(task.Cost))
 	}
 
@@ -151,15 +139,22 @@ func AgentTaskRow(sty *styles.Styles, task AgentTask, width, nameWidth int, now 
 // AgentTaskRows draws tasks in order, aligning every name column to the
 // widest one.
 func AgentTaskRows(sty *styles.Styles, tasks []AgentTask, width int, now time.Time) string {
-	nameWidth := 0
-	for _, task := range tasks {
-		nameWidth = max(nameWidth, lipgloss.Width(RenderAgentName(sty, task.Label)))
-	}
+	nameWidth := AgentNameWidth(sty, tasks)
 	rows := make([]string, len(tasks))
 	for i, task := range tasks {
 		rows[i] = AgentTaskRow(sty, task, width, nameWidth, now)
 	}
 	return strings.Join(rows, "\n")
+}
+
+// AgentNameWidth is the width of the widest rendered name in tasks, which
+// every row pads its name column to.
+func AgentNameWidth(sty *styles.Styles, tasks []AgentTask) int {
+	width := 0
+	for _, task := range tasks {
+		width = max(width, lipgloss.Width(RenderAgentName(sty, task.Label)))
+	}
+	return width
 }
 
 // agentTaskModelFact renders a task's display model and provider, falling

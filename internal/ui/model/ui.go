@@ -2190,13 +2190,11 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 				}
 				// A backgrounded blocking call becomes a dispatched
 				// subagent here, so its child session now has usage.
-				if tr.Metadata != "" {
+				if dispatch, ok := toolMsgItem.(*chat.AgentToolMessageItem); ok && tr.Metadata != "" {
 					var bg agent.AgentBackgroundMetadata
 					if json.Unmarshal([]byte(tr.Metadata), &bg) == nil && bg.Backgrounded {
-						if dispatch, ok := toolMsgItem.(*chat.AgentToolMessageItem); ok {
-							if cmd := m.fetchChildSession(m.childSessionID(dispatch)); cmd != nil {
-								cmds = append(cmds, cmd)
-							}
+						if cmd := m.fetchChildSession(m.childSessionID(dispatch)); cmd != nil {
+							cmds = append(cmds, cmd)
 						}
 					}
 				}
@@ -2579,13 +2577,7 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			m.dialog.CloseDialog(dialog.CommandsID)
 		}
 	case dialog.ActionToggleThinking:
-		cmds = append(cmds, m.updateCoderModel(func(model *config.SelectedModel) string {
-			model.Think = !model.Think
-			if model.Think {
-				return "Thinking mode enabled"
-			}
-			return "Thinking mode disabled"
-		}))
+		cmds = append(cmds, m.toggleThinking())
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionCycleReasoningEffort:
 		cmds = append(cmds, m.cycleReasoningEffort())
@@ -3145,6 +3137,17 @@ func (m *UI) updateCoderModel(change func(*config.SelectedModel) string) tea.Cmd
 	})
 }
 
+// toggleThinking flips the coder model's thinking mode.
+func (m *UI) toggleThinking() tea.Cmd {
+	return m.updateCoderModel(func(sel *config.SelectedModel) string {
+		sel.Think = !sel.Think
+		if sel.Think {
+			return "Thinking mode enabled"
+		}
+		return "Thinking mode disabled"
+	})
+}
+
 // cycleReasoningEffort advances the coder model's reasoning effort to its
 // next configured level, wrapping around. Models that reason without levels
 // toggle thinking instead. Changes persist globally, like the reasoning
@@ -3172,13 +3175,7 @@ func (m *UI) cycleReasoningEffort() tea.Cmd {
 		if model.Reasoning.Thinking != catwalk.ThinkingToggleable {
 			return util.ReportInfo("This model always reasons; thinking cannot be toggled")
 		}
-		return m.updateCoderModel(func(sel *config.SelectedModel) string {
-			sel.Think = !sel.Think
-			if sel.Think {
-				return "Thinking mode enabled"
-			}
-			return "Thinking mode disabled"
-		})
+		return m.toggleThinking()
 	}
 
 	current := sel.ReasoningEffort
@@ -6265,10 +6262,11 @@ func (m *UI) openTasksDialog() tea.Cmd {
 		return nil
 	}
 	tasksDialog := dialog.NewTasks(m.com)
-	tasksDialog.SetTasks(m.taskSnapshot(), time.Now())
+	views := m.taskViews()
+	tasksDialog.SetTasks(taskSnapshot(views), time.Now())
 	m.dialog.OpenDialog(tasksDialog)
 	m.tasks.synced = m.tasks.revision
-	return m.fetchTaskUsage(m.taskUsageIDs(tasksDialog))
+	return m.fetchTaskUsage(taskUsageIDs(tasksDialog, views))
 }
 
 // focusTask closes the Tasks dialog and scrolls the transcript to the task's

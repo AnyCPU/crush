@@ -196,13 +196,28 @@ func startedAt(tc message.ToolCall) time.Time {
 	return time.Now()
 }
 
-// normalizeAccess makes an empty access read, matching the tools.
-func normalizeAccess(access string) string {
-	return common.AgentAccess(access)
+// applyBackground takes the run identity a blocking call's background
+// handoff named. Access is left to the caller, since the agent and fetch
+// items treat a missing access differently.
+func (d *dispatchInfo) applyBackground(meta agent.AgentBackgroundMetadata, tc message.ToolCall) {
+	d.Label = meta.Label
+	if meta.RunID != "" {
+		d.RunID = meta.RunID
+	}
+	d.setResultInfo(meta.RunModel, meta.RunReasoning)
+	if d.Task == "" {
+		d.Task = meta.Task
+	}
+	if d.Started.IsZero() {
+		d.Started = startedAt(tc)
+	}
+	d.State = message.SubAgentReportFinished
 }
 
-// AgentToolMessageItem is a message item that represents an agent tool call.
-type AgentToolMessageItem struct {
+// dispatchToolItem is the tool item shared by the agent and agentic_fetch
+// items: a tool call that nests the subagent's tools and, once it carries a
+// label, drives a subagent run.
+type dispatchToolItem struct {
 	*baseToolMessageItem
 
 	dispatchInfo
@@ -210,9 +225,203 @@ type AgentToolMessageItem struct {
 	nestedTools []ToolMessageItem
 }
 
+// spinning keeps a plain call spinning until its result lands, and a
+// dispatched subagent, which runs on past its tool result, until its report
+// arrives.
+func (a *dispatchToolItem) spinning(state SpinningState) bool {
+	if a.Label != "" {
+		return !a.settled(a.result) && !state.IsCanceled()
+	}
+	return !state.HasResult() && !state.IsCanceled()
+}
+
+// DispatchLabel returns the label of the subagent this item dispatched, or
+// the empty string for a plain blocking call.
+func (a *dispatchToolItem) DispatchLabel() string { return a.Label }
+
+// MarkDispatchRunning puts the item back into its working state after its
+// subagent was reopened with a follow-up.
+func (a *dispatchToolItem) MarkDispatchRunning(runID string) {
+	wasStopping := !a.stopRequestedAt.IsZero()
+	a.stopRequestedAt = time.Time{}
+	if !a.reported {
+		if wasStopping {
+			a.clearCache()
+			a.Bump()
+		}
+		return
+	}
+	a.startRun(runID)
+	a.clearCache()
+	a.Bump()
+}
+
+// MarkDispatchStopping records a stop request for a live, acknowledged run.
+func (a *dispatchToolItem) MarkDispatchStopping() bool {
+	if a.Status() == ToolStatusCanceled || !a.requestStop(a.result) {
+		return false
+	}
+	a.clearCache()
+	a.Bump()
+	return true
+}
+
+// UnmarkDispatchStopping clears a stop request that did not reach the
+// backend.
+func (a *dispatchToolItem) UnmarkDispatchStopping() {
+	if a.stopRequestedAt.IsZero() {
+		return
+	}
+	a.stopRequestedAt = time.Time{}
+	a.clearCache()
+	a.Bump()
+}
+
+// SetRunInfo records the subagent's latest model and effort, from a follow-up
+// that moved it or from its report.
+func (a *dispatchToolItem) SetRunInfo(model, reasoning string) {
+	a.setRunInfo(model, reasoning)
+	a.clearCache()
+	a.Bump()
+}
+
+// MarkDispatchReportedAt records that the dispatched subagent reported back,
+// which stops the item's spinner and records its outcome.
+func (a *dispatchToolItem) MarkDispatchReportedAt(report message.SubAgentReport, at time.Time) {
+	a.applyReport(report, at)
+	a.clearCache()
+	a.Bump()
+}
+
+// MarkDispatchReported records a report that carries no timestamp, as when
+// an item is settled from a state snapshot.
+func (a *dispatchToolItem) MarkDispatchReported() {
+	a.MarkDispatchReportedAt(message.SubAgentReport{}, time.Now())
+}
+
+// DispatchStatus reports what a dispatched subagent is up to. The second
+// return is false for a plain blocking call or a refused dispatch.
+func (a *dispatchToolItem) DispatchStatus() (DispatchStatus, bool) {
+	if a.Label == "" || (a.result != nil && a.result.IsError) {
+		return DispatchStatus{}, false
+	}
+	model, reasoning := a.runInfo()
+	return DispatchStatus{
+		Label:     a.Label,
+		RunID:     a.RunID,
+		State:     a.State,
+		Task:      a.Task,
+		Access:    a.Access,
+		ToolCalls: len(a.nestedTools),
+		Detail:    a.Detail,
+		Running:   !a.settled(a.result) && a.Status() != ToolStatusCanceled,
+		Acked:     a.acked(a.result),
+		Stopping:  a.stopping(),
+		Started:   a.Started,
+		Finished:  a.ReportedAt,
+		Model:     model,
+		Reasoning: reasoning,
+	}, true
+}
+
+// Advance implements [Animatable].
+//
+// Advances the parent's own spinner and every spinning nested tool in
+// one frame, bumping the parent's F6 list-cache version. Nested tools
+// are not list entries of their own — their IDs map to this parent's
+// index in idInxMap and their renders are embedded inline in this
+// parent's output — so the list only checks the parent's version.
+// Without the bump, the list cache would serve the previously rendered
+// frame indefinitely and the spinner would appear frozen.
+func (a *dispatchToolItem) Advance() bool {
+	if a.Status() == ToolStatusCanceled {
+		return false
+	}
+	// A dispatched subagent keeps working after its tool result lands, so
+	// its animation runs until the report arrives.
+	if a.Label == "" && a.result != nil {
+		return false
+	}
+	if a.Label != "" && a.settled(a.result) {
+		return false
+	}
+	changed := a.anim.Advance()
+	changed = advanceNested(a.nestedTools) || changed
+	if changed {
+		a.Bump()
+	}
+	return changed
+}
+
+// restyleAnim implements [animRestyler]. It also reaches nested tools,
+// which are not list entries of their own and therefore never receive
+// the call directly.
+func (a *dispatchToolItem) restyleAnim() {
+	a.baseToolMessageItem.restyleAnim()
+	for _, nested := range a.nestedTools {
+		if ar, ok := nested.(animRestyler); ok {
+			ar.restyleAnim()
+		}
+	}
+}
+
+// advanceNested advances every spinning animatable tool in tools and
+// reports whether any of them changed.
+func advanceNested(tools []ToolMessageItem) bool {
+	changed := false
+	for _, nestedTool := range tools {
+		if s, ok := nestedTool.(Animatable); ok && s.Spinning() && s.Advance() {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// NestedTools returns the nested tools.
+func (a *dispatchToolItem) NestedTools() []ToolMessageItem {
+	return a.nestedTools
+}
+
+// SetNestedTools sets the nested tools.
+//
+// SetNestedTools always bumps the version. The previous design
+// deduped when the slice's length and element pointers were
+// unchanged, but the live update path in internal/ui/model/ui.go
+// mutates existing children in place (SetToolCall / SetResult on the
+// same pointers) and then calls SetNestedTools with the same slice.
+// Pointer-equality dedupe in that case skips the parent Bump even
+// though the parent's rendered output (which embeds the children
+// inline) has changed, leaving a stale parent entry in the list
+// cache. Always bumping is cheap (one uint64 increment) and called
+// at most once per agent event; in the rare case the slice is
+// truly unchanged the worst case is one extra parent re-render
+// while every child cache hit stays warm.
+func (a *dispatchToolItem) SetNestedTools(tools []ToolMessageItem) {
+	a.nestedTools = tools
+	a.clearCache()
+	a.Bump()
+}
+
+// AddNestedTool adds a nested tool.
+func (a *dispatchToolItem) AddNestedTool(tool ToolMessageItem) {
+	// Mark nested tools as simple (compact) rendering.
+	if s, ok := tool.(Compactable); ok {
+		s.SetCompact(true)
+	}
+	a.nestedTools = append(a.nestedTools, tool)
+	a.clearCache()
+	a.Bump()
+}
+
+// AgentToolMessageItem is a message item that represents an agent tool call.
+type AgentToolMessageItem struct {
+	dispatchToolItem
+}
+
 var (
 	_ ToolMessageItem     = (*AgentToolMessageItem)(nil)
 	_ NestedToolContainer = (*AgentToolMessageItem)(nil)
+	_ DispatchItem        = (*AgentToolMessageItem)(nil)
 )
 
 // NewAgentToolMessageItem creates a new [AgentToolMessageItem].
@@ -226,15 +435,7 @@ func NewAgentToolMessageItem(
 	t.baseToolMessageItem = newBaseToolMessageItem(sty, toolCall, result, &AgentToolRenderContext{agent: t}, canceled)
 	t.parseDispatchCall(toolCall)
 	t.adoptDispatchResult(result)
-	// For the agent tool we keep spinning until the tool call is finished.
-	// A dispatched subagent runs on past its tool result, so it spins
-	// until its report arrives instead.
-	t.spinningFunc = func(state SpinningState) bool {
-		if t.Label != "" {
-			return !t.settled(t.result) && !state.IsCanceled()
-		}
-		return !state.HasResult() && !state.IsCanceled()
-	}
+	t.spinningFunc = t.spinning
 	return t
 }
 
@@ -257,7 +458,7 @@ func (a *AgentToolMessageItem) parseDispatchCall(toolCall message.ToolCall) {
 			return
 		}
 		a.Task = params.Prompt
-		a.Access = normalizeAccess(params.Access)
+		a.Access = common.AgentAccess(params.Access)
 		a.State = message.SubAgentReportFinished
 		if a.Started.IsZero() {
 			a.Started = startedAt(toolCall)
@@ -272,7 +473,7 @@ func (a *AgentToolMessageItem) parseDispatchCall(toolCall message.ToolCall) {
 		if a.Task == "" {
 			a.Task = params.Prompt
 		}
-		a.Access = normalizeAccess(params.Access)
+		a.Access = common.AgentAccess(params.Access)
 	}
 }
 
@@ -283,36 +484,23 @@ func (a *AgentToolMessageItem) adoptDispatchResult(result *message.ToolResult) {
 	if result == nil || result.Metadata == "" {
 		return
 	}
-	var probe struct {
-		Backgrounded bool `json:"backgrounded"`
-	}
-	if json.Unmarshal([]byte(result.Metadata), &probe) == nil && probe.Backgrounded {
-		var meta agent.AgentBackgroundMetadata
-		if json.Unmarshal([]byte(result.Metadata), &meta) != nil || meta.Label == "" {
-			return
-		}
-		a.Label = meta.Label
-		if meta.RunID != "" {
-			a.RunID = meta.RunID
-		}
-		a.setResultInfo(meta.RunModel, meta.RunReasoning)
-		if a.Task == "" {
-			a.Task = meta.Task
-		}
-		if meta.Access != "" {
-			a.Access = normalizeAccess(meta.Access)
-		}
-		if a.Started.IsZero() {
-			a.Started = startedAt(a.ToolCall())
-		}
-		a.State = message.SubAgentReportFinished
-		return
-	}
-
-	var meta agent.AgentDispatchResponseMetadata
+	// The background and dispatch metadata share the label and run keys,
+	// so one decode serves both.
+	var meta agent.AgentBackgroundMetadata
 	if json.Unmarshal([]byte(result.Metadata), &meta) != nil {
 		return
 	}
+	if meta.Backgrounded {
+		if meta.Label == "" {
+			return
+		}
+		a.applyBackground(meta, a.ToolCall())
+		if meta.Access != "" {
+			a.Access = common.AgentAccess(meta.Access)
+		}
+		return
+	}
+
 	if meta.Label != "" {
 		a.Label = meta.Label
 	}
@@ -336,184 +524,6 @@ func (a *AgentToolMessageItem) SetResult(res *message.ToolResult) {
 func (a *AgentToolMessageItem) SetToolCall(tc message.ToolCall) {
 	a.baseToolMessageItem.SetToolCall(tc)
 	a.parseDispatchCall(tc)
-}
-
-// DispatchLabel returns the label of the subagent this item dispatched, or
-// the empty string for a synchronous agent call.
-func (a *AgentToolMessageItem) DispatchLabel() string { return a.Label }
-
-// MarkDispatchRunning puts the item back into its working state after its
-// subagent was reopened with a follow-up.
-func (a *AgentToolMessageItem) MarkDispatchRunning(runID string) {
-	wasStopping := !a.stopRequestedAt.IsZero()
-	a.stopRequestedAt = time.Time{}
-	if !a.reported {
-		if wasStopping {
-			a.clearCache()
-			a.Bump()
-		}
-		return
-	}
-	a.startRun(runID)
-	a.clearCache()
-	a.Bump()
-}
-
-// MarkDispatchStopping records a stop request for a live, acknowledged run.
-func (a *AgentToolMessageItem) MarkDispatchStopping() bool {
-	if a.Status() == ToolStatusCanceled || !a.requestStop(a.result) {
-		return false
-	}
-	a.clearCache()
-	a.Bump()
-	return true
-}
-
-// UnmarkDispatchStopping clears a stop request that did not reach the
-// backend.
-func (a *AgentToolMessageItem) UnmarkDispatchStopping() {
-	if a.stopRequestedAt.IsZero() {
-		return
-	}
-	a.stopRequestedAt = time.Time{}
-	a.clearCache()
-	a.Bump()
-}
-
-// SetRunInfo records the subagent's latest model and effort, from a follow-up
-// that moved it or from its report.
-func (a *AgentToolMessageItem) SetRunInfo(model, reasoning string) {
-	a.setRunInfo(model, reasoning)
-	a.clearCache()
-	a.Bump()
-}
-
-// MarkDispatchReportedAt records that the dispatched subagent reported back,
-// which stops the item's spinner and records its outcome.
-func (a *AgentToolMessageItem) MarkDispatchReportedAt(report message.SubAgentReport, at time.Time) {
-	a.applyReport(report, at)
-	a.clearCache()
-	a.Bump()
-}
-
-// MarkDispatchReported records a report that carries no timestamp, as when
-// an item is settled from a state snapshot.
-func (a *AgentToolMessageItem) MarkDispatchReported() {
-	a.MarkDispatchReportedAt(message.SubAgentReport{}, time.Now())
-}
-
-// Advance implements [Animatable].
-//
-// Advances the parent's own spinner and every spinning nested tool in
-// one frame, bumping the parent's F6 list-cache version. Nested tools
-// are not list entries of their own — their IDs map to this parent's
-// index in idInxMap and their renders are embedded inline in this
-// parent's output — so the list only checks the parent's version.
-// Without the bump, the list cache would serve the previously rendered
-// frame indefinitely and the spinner would appear frozen.
-func (a *AgentToolMessageItem) Advance() bool {
-	if a.Status() == ToolStatusCanceled {
-		return false
-	}
-	// A dispatched subagent keeps working after its tool result lands, so
-	// its animation runs until the report arrives.
-	if a.Label == "" && a.result != nil {
-		return false
-	}
-	if a.Label != "" && a.settled(a.result) {
-		return false
-	}
-	changed := a.anim.Advance()
-	changed = advanceNested(a.nestedTools) || changed
-	if changed {
-		a.Bump()
-	}
-	return changed
-}
-
-// restyleAnim implements [animRestyler]. It also reaches nested tools,
-// which are not list entries of their own and therefore never receive
-// the call directly.
-func (a *AgentToolMessageItem) restyleAnim() {
-	a.baseToolMessageItem.restyleAnim()
-	for _, nested := range a.nestedTools {
-		if ar, ok := nested.(animRestyler); ok {
-			ar.restyleAnim()
-		}
-	}
-}
-
-// advanceNested advances every spinning animatable tool in tools and
-// reports whether any of them changed.
-func advanceNested(tools []ToolMessageItem) bool {
-	changed := false
-	for _, nestedTool := range tools {
-		if s, ok := nestedTool.(Animatable); ok && s.Spinning() && s.Advance() {
-			changed = true
-		}
-	}
-	return changed
-}
-
-// NestedTools returns the nested tools.
-func (a *AgentToolMessageItem) NestedTools() []ToolMessageItem {
-	return a.nestedTools
-}
-
-// SetNestedTools sets the nested tools.
-//
-// SetNestedTools always bumps the version. The previous design
-// deduped when the slice's length and element pointers were
-// unchanged, but the live update path in internal/ui/model/ui.go
-// mutates existing children in place (SetToolCall / SetResult on the
-// same pointers) and then calls SetNestedTools with the same slice.
-// Pointer-equality dedupe in that case skips the parent Bump even
-// though the parent's rendered output (which embeds the children
-// inline) has changed, leaving a stale parent entry in the list
-// cache. Always bumping is cheap (one uint64 increment) and called
-// at most once per agent event; in the rare case the slice is
-// truly unchanged the worst case is one extra parent re-render
-// while every child cache hit stays warm.
-func (a *AgentToolMessageItem) SetNestedTools(tools []ToolMessageItem) {
-	a.nestedTools = tools
-	a.clearCache()
-	a.Bump()
-}
-
-// AddNestedTool adds a nested tool.
-func (a *AgentToolMessageItem) AddNestedTool(tool ToolMessageItem) {
-	// Mark nested tools as simple (compact) rendering.
-	if s, ok := tool.(Compactable); ok {
-		s.SetCompact(true)
-	}
-	a.nestedTools = append(a.nestedTools, tool)
-	a.clearCache()
-	a.Bump()
-}
-
-// DispatchStatus reports what a dispatched subagent is up to. The second
-// return is false for a synchronous agent call or a refused dispatch.
-func (a *AgentToolMessageItem) DispatchStatus() (DispatchStatus, bool) {
-	if a.Label == "" || (a.result != nil && a.result.IsError) {
-		return DispatchStatus{}, false
-	}
-	model, reasoning := a.runInfo()
-	return DispatchStatus{
-		Label:     a.Label,
-		RunID:     a.RunID,
-		State:     a.State,
-		Task:      a.Task,
-		Access:    a.Access,
-		ToolCalls: len(a.nestedTools),
-		Detail:    a.Detail,
-		Running:   !a.settled(a.result) && a.Status() != ToolStatusCanceled,
-		Acked:     a.acked(a.result),
-		Stopping:  a.stopping(),
-		Started:   a.Started,
-		Finished:  a.ReportedAt,
-		Model:     model,
-		Reasoning: reasoning,
-	}, true
 }
 
 // AgentToolRenderContext renders agent tool messages.
@@ -618,11 +628,7 @@ func (r *AgentToolRenderContext) RenderTool(sty *styles.Styles, width int, opts 
 
 // AgenticFetchToolMessageItem is a message item that represents an agentic fetch tool call.
 type AgenticFetchToolMessageItem struct {
-	*baseToolMessageItem
-
-	dispatchInfo
-
-	nestedTools []ToolMessageItem
+	dispatchToolItem
 }
 
 var (
@@ -642,14 +648,7 @@ func NewAgenticFetchToolMessageItem(
 	t.baseToolMessageItem = newBaseToolMessageItem(sty, toolCall, result, &AgenticFetchToolRenderContext{fetch: t}, canceled)
 	t.parseFetchCall(toolCall)
 	t.adoptBackground(result)
-	// A fetch keeps spinning until the tool call finishes, or, once it was
-	// moved to the background, until its report arrives.
-	t.spinningFunc = func(state SpinningState) bool {
-		if t.Label != "" {
-			return !t.settled(t.result) && !state.IsCanceled()
-		}
-		return !state.HasResult() && !state.IsCanceled()
-	}
+	t.spinningFunc = t.spinning
 	return t
 }
 
@@ -678,19 +677,8 @@ func (a *AgenticFetchToolMessageItem) adoptBackground(result *message.ToolResult
 	if json.Unmarshal([]byte(result.Metadata), &meta) != nil || !meta.Backgrounded || meta.Label == "" {
 		return
 	}
-	a.Label = meta.Label
-	if meta.RunID != "" {
-		a.RunID = meta.RunID
-	}
-	a.setResultInfo(meta.RunModel, meta.RunReasoning)
-	if a.Task == "" {
-		a.Task = meta.Task
-	}
-	a.Access = normalizeAccess(meta.Access)
-	if a.Started.IsZero() {
-		a.Started = startedAt(a.ToolCall())
-	}
-	a.State = message.SubAgentReportFinished
+	a.applyBackground(meta, a.ToolCall())
+	a.Access = common.AgentAccess(meta.Access)
 }
 
 // SetResult records the result and adopts a background handoff.
@@ -703,146 +691,6 @@ func (a *AgenticFetchToolMessageItem) SetResult(res *message.ToolResult) {
 func (a *AgenticFetchToolMessageItem) SetToolCall(tc message.ToolCall) {
 	a.baseToolMessageItem.SetToolCall(tc)
 	a.parseFetchCall(tc)
-}
-
-// DispatchLabel returns the label the fetch took when it was backgrounded.
-func (a *AgenticFetchToolMessageItem) DispatchLabel() string { return a.Label }
-
-// SetRunInfo records the subagent's latest model and effort.
-func (a *AgenticFetchToolMessageItem) SetRunInfo(model, reasoning string) {
-	a.setRunInfo(model, reasoning)
-	a.clearCache()
-	a.Bump()
-}
-
-// MarkDispatchRunning puts a reopened backgrounded fetch back to work.
-func (a *AgenticFetchToolMessageItem) MarkDispatchRunning(runID string) {
-	wasStopping := !a.stopRequestedAt.IsZero()
-	a.stopRequestedAt = time.Time{}
-	if !a.reported {
-		if wasStopping {
-			a.clearCache()
-			a.Bump()
-		}
-		return
-	}
-	a.startRun(runID)
-	a.clearCache()
-	a.Bump()
-}
-
-// MarkDispatchStopping records a stop request for a live, acknowledged run.
-func (a *AgenticFetchToolMessageItem) MarkDispatchStopping() bool {
-	if a.Status() == ToolStatusCanceled || !a.requestStop(a.result) {
-		return false
-	}
-	a.clearCache()
-	a.Bump()
-	return true
-}
-
-// UnmarkDispatchStopping clears a stop request that did not reach the
-// backend.
-func (a *AgenticFetchToolMessageItem) UnmarkDispatchStopping() {
-	if a.stopRequestedAt.IsZero() {
-		return
-	}
-	a.stopRequestedAt = time.Time{}
-	a.clearCache()
-	a.Bump()
-}
-
-// MarkDispatchReportedAt records the fetch's report.
-func (a *AgenticFetchToolMessageItem) MarkDispatchReportedAt(report message.SubAgentReport, at time.Time) {
-	a.applyReport(report, at)
-	a.clearCache()
-	a.Bump()
-}
-
-// MarkDispatchReported records a report that carries no timestamp.
-func (a *AgenticFetchToolMessageItem) MarkDispatchReported() {
-	a.MarkDispatchReportedAt(message.SubAgentReport{}, time.Now())
-}
-
-// DispatchStatus reports what a backgrounded fetch is up to. The second
-// return is false while it is still a plain blocking call.
-func (a *AgenticFetchToolMessageItem) DispatchStatus() (DispatchStatus, bool) {
-	if a.Label == "" || (a.result != nil && a.result.IsError) {
-		return DispatchStatus{}, false
-	}
-	model, reasoning := a.runInfo()
-	return DispatchStatus{
-		Label:     a.Label,
-		RunID:     a.RunID,
-		State:     a.State,
-		Task:      a.Task,
-		Access:    a.Access,
-		ToolCalls: len(a.nestedTools),
-		Detail:    a.Detail,
-		Running:   !a.settled(a.result) && a.Status() != ToolStatusCanceled,
-		Acked:     a.acked(a.result),
-		Stopping:  a.stopping(),
-		Started:   a.Started,
-		Finished:  a.ReportedAt,
-		Model:     model,
-		Reasoning: reasoning,
-	}, true
-}
-
-// Advance implements [Animatable]. See [AgentToolMessageItem.Advance]
-// for the parent-bump rationale; without an override the embedded base
-// Advance would never advance the nested children.
-func (a *AgenticFetchToolMessageItem) Advance() bool {
-	if a.Status() == ToolStatusCanceled {
-		return false
-	}
-	if a.Label == "" && a.result != nil {
-		return false
-	}
-	if a.Label != "" && a.settled(a.result) {
-		return false
-	}
-	changed := a.anim.Advance()
-	changed = advanceNested(a.nestedTools) || changed
-	if changed {
-		a.Bump()
-	}
-	return changed
-}
-
-// restyleAnim implements [animRestyler]. See
-// [AgentToolMessageItem.restyleAnim] for the nested-tool rationale.
-func (a *AgenticFetchToolMessageItem) restyleAnim() {
-	a.baseToolMessageItem.restyleAnim()
-	for _, nested := range a.nestedTools {
-		if ar, ok := nested.(animRestyler); ok {
-			ar.restyleAnim()
-		}
-	}
-}
-
-// NestedTools returns the nested tools.
-func (a *AgenticFetchToolMessageItem) NestedTools() []ToolMessageItem {
-	return a.nestedTools
-}
-
-// SetNestedTools sets the nested tools. Always bumps the version;
-// see [AgentToolMessageItem.SetNestedTools] for the rationale.
-func (a *AgenticFetchToolMessageItem) SetNestedTools(tools []ToolMessageItem) {
-	a.nestedTools = tools
-	a.clearCache()
-	a.Bump()
-}
-
-// AddNestedTool adds a nested tool.
-func (a *AgenticFetchToolMessageItem) AddNestedTool(tool ToolMessageItem) {
-	// Mark nested tools as simple (compact) rendering.
-	if s, ok := tool.(Compactable); ok {
-		s.SetCompact(true)
-	}
-	a.nestedTools = append(a.nestedTools, tool)
-	a.clearCache()
-	a.Bump()
 }
 
 // AgenticFetchToolRenderContext renders agentic fetch tool messages.
@@ -986,12 +834,7 @@ func SubagentReportTitle(sty *styles.Styles, label string) string {
 
 // subagentTarget renders "→ Name label", how every subagent header names one.
 func subagentTarget(sty *styles.Styles, label string) string {
-	return sty.Tool.MCPArrow.String() + " " + RenderSubagentName(sty, label)
-}
-
-// RenderSubagentName renders the accented first name apart from the label.
-func RenderSubagentName(sty *styles.Styles, label string) string {
-	return common.RenderAgentName(sty, label)
+	return sty.Tool.MCPArrow.String() + " " + common.RenderAgentName(sty, label)
 }
 
 // runInfoFromResult reads the model and effort a subagent tool result

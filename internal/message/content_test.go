@@ -223,6 +223,15 @@ func TestParseSubAgentReportPromptReadsOldForm(t *testing.T) {
 	require.Equal(t, SubAgentReport{Label: "audit", Output: "done"}, got)
 }
 
+func TestParseSubAgentReportPromptRejectsNonDoubleQuoted(t *testing.T) {
+	t.Parallel()
+
+	for _, header := range []string{"label=`audit`", "label='a'", `label="open`} {
+		_, ok := ParseSubAgentReportPrompt("<subagent-report " + header + ">\ndone\n</subagent-report>")
+		require.False(t, ok, header)
+	}
+}
+
 func TestSubAgentReportStateFallback(t *testing.T) {
 	t.Parallel()
 

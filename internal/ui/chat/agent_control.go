@@ -133,7 +133,3 @@ func agentStatusRows(sty *styles.Styles, result *message.ToolResult, width int) 
 	}
 	return common.AgentTaskRows(sty, tasks, width, time.Now())
 }
-
-func agentStateIcon(sty *styles.Styles, state agent.SubagentState) string {
-	return common.AgentStateIcon(sty, state)
-}

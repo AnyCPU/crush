@@ -10,6 +10,7 @@ import (
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/list"
 	"github.com/charmbracelet/crush/internal/ui/styles"
@@ -33,7 +34,6 @@ type Tasks struct {
 	list  *list.FilterableList
 	input textinput.Model
 	tasks []common.AgentTask
-	now   time.Time
 
 	// confirmStop is the run an open stop confirmation refers to, nil when
 	// no confirmation is open.
@@ -66,6 +66,9 @@ type TaskItem struct {
 	t         *styles.Styles
 	nameWidth int
 	now       time.Time
+	// timing is the timing text the cached render shows; the row only
+	// depends on the clock through it.
+	timing string
 
 	m       fuzzy.Match
 	cache   map[int]string
@@ -79,7 +82,7 @@ var (
 
 // NewTasks creates a new tasks dialog.
 func NewTasks(com *common.Common) *Tasks {
-	t := &Tasks{com: com, now: time.Now()}
+	t := &Tasks{com: com}
 
 	h := help.New()
 	h.Styles = com.Styles.DialogHelpStyles()
@@ -141,7 +144,6 @@ func (t *Tasks) ID() string {
 // SetTasks updates the dialog from a snapshot. It no-ops when the snapshot
 // is unchanged, so a live update does not move the selection or scroll.
 func (t *Tasks) SetTasks(tasks []common.AgentTask, now time.Time) bool {
-	t.now = now
 	if slices.Equal(t.tasks, tasks) {
 		return false
 	}
@@ -153,10 +155,7 @@ func (t *Tasks) SetTasks(tasks []common.AgentTask, now time.Time) bool {
 	}
 	offsetIdx, offsetLine := t.list.ScrollPosition()
 
-	nameWidth := 0
-	for _, task := range tasks {
-		nameWidth = max(nameWidth, ansi.StringWidth(common.RenderAgentName(t.com.Styles, task.Label)))
-	}
+	nameWidth := common.AgentNameWidth(t.com.Styles, tasks)
 	items := make([]list.FilterableItem, len(tasks))
 	for i, task := range tasks {
 		items[i] = &TaskItem{
@@ -165,6 +164,7 @@ func (t *Tasks) SetTasks(tasks []common.AgentTask, now time.Time) bool {
 			t:         t.com.Styles,
 			nameWidth: nameWidth,
 			now:       now,
+			timing:    common.AgentTiming(task, now),
 		}
 	}
 	t.list.SetItems(items...)
@@ -207,16 +207,20 @@ func (t *Tasks) Len() int {
 	return len(t.tasks)
 }
 
-// SetNow advances the animation clock without rebuilding the snapshot.
+// SetNow advances the animation clock without rebuilding the snapshot. A
+// row's render is only dropped when its timing text actually changed, which
+// is about once a second rather than on every frame.
 func (t *Tasks) SetNow(now time.Time) {
-	t.now = now
 	for _, item := range t.list.Items() {
 		taskItem, ok := item.(*TaskItem)
 		if !ok {
 			continue
 		}
 		taskItem.now = now
-		taskItem.clearCache()
+		if timing := common.AgentTiming(taskItem.task, now); timing != taskItem.timing {
+			taskItem.timing = timing
+			taskItem.clearCache()
+		}
 		if taskItem.task.Running {
 			taskItem.Bump()
 		}
@@ -425,11 +429,11 @@ func (t *Tasks) counts() string {
 			continue
 		}
 		switch task.State {
-		case "failed":
+		case agent.SubagentFailed:
 			failed++
-		case "stopped":
+		case agent.SubagentStopped:
 			stopped++
-		case "interrupted":
+		case agent.SubagentInterrupted:
 			interrupted++
 		default:
 			finished++
@@ -538,8 +542,5 @@ func (i *TaskItem) clearCache() {
 
 // oneLine flattens text to a single line for a row.
 func oneLine(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\t", " ")
-	return strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+	return strings.Join(strings.Fields(s), " ")
 }

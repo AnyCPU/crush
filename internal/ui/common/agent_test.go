@@ -116,7 +116,6 @@ func TestAgentTaskRowShowsStopping(t *testing.T) {
 		State:     agent.SubagentStopping,
 		Running:   true,
 		Acked:     true,
-		Stopping:  true,
 		ToolCalls: 1,
 		Started:   now.Add(-90 * time.Second),
 	}, 120, 20, now))
