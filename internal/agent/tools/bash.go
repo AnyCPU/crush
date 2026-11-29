@@ -60,6 +60,10 @@ const (
 	DefaultAutoBackgroundAfter = 60 // Commands taking longer automatically become background jobs
 	MaxOutputLength            = 30000
 	BashNoOutput               = "no output"
+
+	// backgroundFastFailWait is how long a background command is watched
+	// for an early exit before it is reported as a running job.
+	backgroundFastFailWait = time.Second
 )
 
 //go:embed bash.md.tpl
@@ -359,19 +363,22 @@ func executeBashCommand(ctx context.Context, params BashParams, execWorkingDir, 
 			return fantasy.NewTextErrorResponse("Failed to start background shell: " + err.Error()), nil
 		}
 
-		// Wait a short time to detect fast failures (blocked commands, syntax errors, etc.)
-		time.Sleep(1 * time.Second)
+		// Wait a short time to detect fast failures (blocked commands,
+		// syntax errors, etc.), returning early when the command finishes
+		// or the call is cancelled. A cancelled call still reports the
+		// job, which keeps running detached.
+		fastFailTimer := time.NewTimer(backgroundFastFailWait)
+		select {
+		case <-bgShell.Done():
+		case <-fastFailTimer.C:
+		case <-ctx.Done():
+		}
+		fastFailTimer.Stop()
 		stdout, stderr, done, execErr := bgShell.GetOutput()
 
 		if done {
 			// Command failed or completed very quickly
 			bgManager.Remove(bgShell.ID)
-
-			interrupted := shell.IsInterrupt(execErr)
-			exitCode := shell.ExitCode(execErr)
-			if exitCode == 0 && !interrupted && execErr != nil {
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("[Job %s] Error executing command: %s", bgShell.ID, execErr)), nil
-			}
 
 			stdout = formatOutput(stdout, stderr, execErr, spillDir)
 
@@ -445,12 +452,6 @@ wait:
 		// Don't call Kill() as it cancels the context and corrupts the exit code
 		bgManager.Remove(bgShell.ID)
 
-		interrupted := shell.IsInterrupt(execErr)
-		exitCode := shell.ExitCode(execErr)
-		if exitCode == 0 && !interrupted && execErr != nil {
-			return fantasy.NewTextErrorResponse(fmt.Sprintf("[Job %s] Error executing command: %s", bgShell.ID, execErr)), nil
-		}
-
 		stdout = formatOutput(stdout, stderr, execErr, spillDir)
 
 		metadata := BashResponseMetadata{
@@ -481,29 +482,17 @@ wait:
 	return fantasy.WithResponseMetadata(fantasy.NewTextResponse(response), metadata), nil
 }
 
-// formatOutput formats the output of a completed command with error handling
+// formatOutput joins stdout, stderr, and how the command ended.
 func formatOutput(stdout, stderr string, execErr error, spillDir string) string {
-	interrupted := shell.IsInterrupt(execErr)
-	exitCode := shell.ExitCode(execErr)
-
 	stdout = truncateOutput(stdout, spillDir)
 	stderr = truncateOutput(stderr, spillDir)
 
 	errorMessage := stderr
-	if errorMessage == "" && execErr != nil {
-		errorMessage = execErr.Error()
-	}
-
-	if interrupted {
+	if status := shell.Describe(execErr); status != "" {
 		if errorMessage != "" {
 			errorMessage += "\n"
 		}
-		errorMessage += "Command was aborted before completion"
-	} else if exitCode != 0 {
-		if errorMessage != "" {
-			errorMessage += "\n"
-		}
-		errorMessage += fmt.Sprintf("Exit code %d", exitCode)
+		errorMessage += status
 	}
 
 	hasBothOutputs := stdout != "" && stderr != ""

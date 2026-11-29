@@ -243,23 +243,34 @@ func newContentLine(text string) contentLine {
 	return contentLine{text: text, choiceIdx: -1}
 }
 
-// sectionHeight returns the visual line count of a text block
-// wrapped at width.
-func sectionHeight(text string, width int) int {
-	if text == "" {
-		return 0
-	}
-	return strings.Count(ansi.Wrap(text, width, ""), "\n") + 1
+// questionGutter is the indent of everything under a question's
+// header (descriptions, choices, editors), matching the choice bar.
+const questionGutter = "  "
+
+// questionHeader renders the question icon and text, wrapping the
+// text with a hanging indent so continuation lines sit under the
+// first word rather than back at the left edge.
+func questionHeader(sty *styles.Styles, focused bool, text string, width int) string {
+	icon := questionIconPrompt(sty, focused)
+	return strings.Join(wrapHanging(text, width, icon, sty.Editor.QuestionUnselected), "\n")
 }
 
-// wrapIndent wraps text at width and prefixes every continuation
-// line with indent so multi-line content aligns under the first
-// line's content rather than flush left.
-func wrapIndent(text string, width int, indent string) string {
-	wrapped := ansi.Wrap(text, width, "")
-	lines := strings.Split(wrapped, "\n")
-	for i := 1; i < len(lines); i++ {
-		lines[i] = indent + lines[i]
+// questionDescription renders a question's markdown description at
+// width, indented to the gutter so it lines up with the choices and
+// editors below it.
+func questionDescription(sty *styles.Styles, desc string, width int) string {
+	inner := max(1, width-len(questionGutter))
+	r := common.MarkdownRenderer(sty, inner)
+	mu := common.LockMarkdownRenderer(r)
+	mu.Lock()
+	out, err := r.Render(desc)
+	mu.Unlock()
+	if err != nil {
+		out = ansi.Wrap(desc, inner, "")
+	}
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = questionGutter + l
 	}
 	return strings.Join(lines, "\n")
 }
@@ -271,7 +282,7 @@ func drawStyledText(scr uv.Screen, area uv.Rectangle, text string) int {
 		return 0
 	}
 	uv.NewStyledString(text).Draw(scr, area)
-	return strings.Count(text, "\n") + 1
+	return blockHeight(text)
 }
 
 // buildLines renders the entire choice list into a flat slice of
@@ -296,15 +307,12 @@ func (c *choiceList) buildLines(innerWidth int, fillInPrefix string, itemFn choi
 	}
 
 	// Question header + blank separator.
-	icon := c.iconPrompt()
-	iconWidth := lipgloss.Width(icon)
-	qIndent := strings.Repeat(" ", iconWidth)
-	push(icon + c.Styles.Editor.QuestionUnselected.Render(wrapIndent(c.Request.Text, innerWidth-iconWidth, qIndent)))
+	push(questionHeader(c.Styles, c.focused, c.Request.Text, innerWidth))
 	push("")
 
 	// Optional markdown description + blank separator.
 	if c.Request.Description != "" {
-		push(c.renderDescription(innerWidth))
+		push(questionDescription(c.Styles, c.Request.Description, innerWidth))
 		push("")
 	}
 
@@ -326,7 +334,7 @@ func (c *choiceList) buildLines(innerWidth int, fillInPrefix string, itemFn choi
 		}
 		hang(itemFn(i, ch, active, innerWidth))
 		if ch.Description != "" {
-			hang(bodyStyle.Render(wrapIndent(ch.Description, innerWidth-lipgloss.Width(bar), "")))
+			hang(bodyStyle.Render(ansi.Wrap(ch.Description, innerWidth-lipgloss.Width(bar), "")))
 		}
 
 		// Inline note editor or saved note for this choice.
@@ -374,19 +382,6 @@ func (c *choiceList) buildLines(innerWidth int, fillInPrefix string, itemFn choi
 	return lines
 }
 
-// renderDescription renders the markdown description at width.
-func (c *choiceList) renderDescription(width int) string {
-	r := common.MarkdownRenderer(c.Styles, width)
-	mu := common.LockMarkdownRenderer(r)
-	mu.Lock()
-	out, err := r.Render(c.Request.Description)
-	mu.Unlock()
-	if err != nil {
-		return c.Request.Description
-	}
-	return strings.TrimSuffix(out, "\n")
-}
-
 // choiceItemRenderer renders a choice's label content as a string.
 // The bar prefix is applied by buildLines so that continuation
 // lines also receive it. innerWidth is the available content
@@ -397,15 +392,15 @@ type choiceItemRenderer func(index int, choice question.Choice, active bool, inn
 // height returns the total visual height at the given width. It is
 // len(buildLines), the single source of truth for layout, and a
 // pure function of the width passed in so it always agrees with
-// the width drawContent will use this frame.
-func (c *choiceList) height(width int) int {
+// the width drawContent will use this frame. itemFn must be the
+// renderer the component draws with so wrapped labels are counted
+// at their real height.
+func (c *choiceList) height(width int, itemFn choiceItemRenderer) int {
 	if width <= 0 {
 		width = c.lastWidth
 	}
 	innerWidth := min(width-4, choiceListMaxWidth)
-	return len(c.buildLines(innerWidth, "> ", func(int, question.Choice, bool, int) string {
-		return "x" // single-line placeholder; only count matters
-	}))
+	return len(c.buildLines(innerWidth, "> ", itemFn))
 }
 
 func (c *choiceList) heightChanged() bool {
@@ -470,7 +465,7 @@ func (c *choiceList) drawContent(scr uv.Screen, area uv.Rectangle, fillInPrefix 
 	}
 
 	if overflow {
-		contentWidth--
+		contentWidth = max(0, contentWidth-1)
 	}
 	c.lastLines = lines
 	c.lastViewport = viewport
@@ -561,6 +556,7 @@ func (c *choiceList) buildChoiceCompositor(lines []contentLine, area uv.Rectangl
 		}
 	}
 
+	contentWidth = max(0, contentWidth)
 	var layers []*lipgloss.Layer
 	for choiceIdx, r := range ranges {
 		height := r.max - r.min + 1

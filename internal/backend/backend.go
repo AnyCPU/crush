@@ -525,9 +525,11 @@ func (b *Backend) CreateWorkspace(args proto.Workspace) (*Workspace, proto.Works
 		return nil, proto.Workspace{}, fmt.Errorf("failed to initialize config: %w", err)
 	}
 
-	cfg.Overrides().EnabledChannels = args.Channels
-	cfg.Overrides().PermissionMode = proto.ProtoModeToPermission(args.PermissionMode)
-	cfg.Overrides().Prompts = args.Prompts
+	cfg.UpdateOverrides(func(o *config.RuntimeOverrides) {
+		o.EnabledChannels = args.Channels
+		o.PermissionMode = proto.ProtoModeToPermission(args.PermissionMode)
+		o.Prompts = args.Prompts
+	})
 
 	if err := createDotCrushDir(cfg.Config().Options.DataDirectory); err != nil {
 		return nil, proto.Workspace{}, fmt.Errorf("failed to create data directory: %w", err)
@@ -557,6 +559,8 @@ func (b *Backend) CreateWorkspace(args proto.Workspace) (*Workspace, proto.Works
 		skills.WithWorkingDir(discoveryCfg.WorkingDir),
 	)
 
+	// A failed app.New has already released conn, so it is not released
+	// again here.
 	appWorkspace, err := app.New(b.ctx, conn, cfg, skillsMgr)
 	if err != nil {
 		return nil, proto.Workspace{}, fmt.Errorf("failed to create app workspace: %w", err)
@@ -1465,6 +1469,7 @@ func workspaceToProto(ws *Workspace) proto.Workspace {
 		DataDir:        cfg.Options.DataDirectory,
 		Debug:          cfg.Options.Debug,
 		Config:         cfg,
+		ShouldOnboard:  ws.Cfg.ShouldOnboard(),
 		Version:        version.Version,
 	}
 	if ws.Skills != nil {

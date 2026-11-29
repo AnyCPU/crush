@@ -9,6 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/tree"
 	"github.com/charmbracelet/crush/internal/agent"
+	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/styles"
@@ -212,6 +213,18 @@ func (d *dispatchInfo) applyBackground(meta agent.AgentBackgroundMetadata, tc me
 		d.Started = startedAt(tc)
 	}
 	d.State = message.SubAgentReportFinished
+}
+
+// HasNestedTools reports whether calls of the named tool render as a
+// [NestedToolContainer], showing the tool calls of the agent session they
+// started. Loading a transcript uses it to know which nested sessions to
+// read before the items are built.
+func HasNestedTools(toolName string) bool {
+	switch toolName {
+	case agent.AgentToolName, agent.AgentDispatchToolName, tools.AgenticFetchToolName:
+		return true
+	}
+	return false
 }
 
 // dispatchToolItem is the tool item shared by the agent and agentic_fetch

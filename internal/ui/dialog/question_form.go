@@ -3,6 +3,7 @@ package dialog
 import (
 	"fmt"
 	"image"
+	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -15,11 +16,20 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// questionResponder extends InlineEditor with access to the last
-// response. Used internally by QuestionForm to collect answers
-// from child components.
+// questionResponder is a question tab inside a QuestionForm. It is an
+// [InlineEditor] whose HandleKey also reports whether it used the key,
+// so the form can give an unused esc its batch-wide meaning (cancel)
+// while esc inside a focused text field or note stays with the
+// question.
 type questionResponder interface {
-	InlineEditor
+	// HandleKey processes a key press. done reports that the question
+	// was answered; handled reports that the key was used.
+	HandleKey(msg tea.KeyPressMsg) (done, handled bool, cmd tea.Cmd)
+	ShortHelp() []key.Binding
+	Height(width int) int
+	Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor
+	HeightChanged() bool
+	SetFocused(focused bool)
 	Response() question.Answer
 	SetHover(x, y int)
 	HandleMouseClick(x, y int) (done bool, handled bool)
@@ -73,6 +83,9 @@ var _ CollapsibleInlineEditor = (*QuestionForm)(nil)
 func NewQuestionForm(sty *styles.Styles, batch question.Request) *QuestionForm {
 	comps := make([]questionResponder, len(batch.Questions))
 	labels := make([]string, len(batch.Questions))
+	// The confirm summary has room to wrap, so it names each question
+	// in full rather than by its shortened tab label.
+	summaryLabels := make([]string, len(batch.Questions))
 	ids := make([]string, len(batch.Questions))
 	for i, req := range batch.Questions {
 		switch req.Type {
@@ -87,8 +100,10 @@ func NewQuestionForm(sty *styles.Styles, batch question.Request) *QuestionForm {
 		}
 		if req.Label != "" {
 			labels[i] = req.Label
+			summaryLabels[i] = req.Label
 		} else {
 			labels[i] = shortLabel(req.Text)
+			summaryLabels[i] = strings.Join(strings.Fields(req.Text), " ")
 		}
 		ids[i] = req.ID
 	}
@@ -109,7 +124,7 @@ func NewQuestionForm(sty *styles.Styles, batch question.Request) *QuestionForm {
 			sty,
 			confirmTitle,
 			batch.ConfirmDescription,
-			labels,
+			summaryLabels,
 			batch.Questions,
 			answers,
 		)
@@ -159,15 +174,14 @@ func NewQuestionForm(sty *styles.Styles, batch question.Request) *QuestionForm {
 	return f
 }
 
-// shortLabel truncates a question to at most three words for use
-// as a tab header.
+// tabLabelMaxWidth caps the width of a tab header derived from the
+// question text.
+const tabLabelMaxWidth = 24
+
+// shortLabel shortens a question to fit a tab header, cutting by
+// width with an ellipsis so a clipped label reads as clipped.
 func shortLabel(q string) string {
-	q = strings.ReplaceAll(q, "\n", " ")
-	words := strings.Fields(q)
-	if len(words) > 3 {
-		words = words[:3]
-	}
-	return strings.Join(words, " ")
+	return ansi.Truncate(strings.Join(strings.Fields(q), " "), tabLabelMaxWidth, "…")
 }
 
 // isConfirmTab reports whether the active tab is the confirm tab.
@@ -213,22 +227,19 @@ func (f *QuestionForm) HandleKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 
 	// Confirm tab delegates to ConfirmComponent.
 	if f.isConfirmTab() {
-		done, cmd := f.confirmComp.HandleKey(msg)
-		if done {
-			return true, cmd
-		}
-		return false, cmd
+		done, _, cmd := f.confirmComp.HandleKey(msg)
+		return done, cmd
 	}
 
-	// Global keys for question tabs.
-	if key.Matches(msg, f.keyClose) {
-		f.cancel()
-		return true, nil
-	}
-
-	// Route to active question.
+	// Route to active question. Esc inside a focused text field belongs
+	// to the question (it closes the field); an esc it leaves unused
+	// cancels the batch.
 	if f.activeIdx < f.numQuestions {
-		done, cmd := f.questions[f.activeIdx].HandleKey(msg)
+		done, handled, cmd := f.questions[f.activeIdx].HandleKey(msg)
+		if !handled && key.Matches(msg, f.keyClose) {
+			f.cancel()
+			return true, nil
+		}
 		if done {
 			resp := f.questions[f.activeIdx].Response()
 			f.answers[f.activeIdx] = &resp
@@ -337,6 +348,11 @@ func (f *QuestionForm) ShortHelp() []key.Binding {
 	bindings := []key.Binding{f.keyPrevTab, f.keyNextTab}
 	if f.activeIdx < f.numQuestions {
 		bindings = append(bindings, f.questions[f.activeIdx].ShortHelp()...)
+	}
+	// A question only lists esc while it keeps esc for a text field;
+	// otherwise esc cancels the batch.
+	if !slices.ContainsFunc(bindings, func(b key.Binding) bool { return b.Help().Key == cancelKey.Help().Key }) {
+		bindings = append(bindings, cancelKey)
 	}
 	return bindings
 }
