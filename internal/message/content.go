@@ -16,6 +16,7 @@ import (
 	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/google"
 	"charm.land/fantasy/providers/openai"
+	"github.com/charmbracelet/crush/internal/mcpname"
 	"github.com/charmbracelet/crush/internal/stringext"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -226,12 +227,22 @@ type SubAgentReport struct {
 	// Reasoning is the effort in effect, for display; empty when the
 	// model has no effort levels.
 	Reasoning string `json:"reasoning,omitempty"`
+	// MidTurn marks a report folded into a running turn alongside tool
+	// results, where it needs a note telling the model to act on it.
+	// It is stored so the replayed history matches what the model saw.
+	MidTurn bool `json:"mid_turn,omitempty"`
 	// Job is the ID of the background shell this reports on, set when the
 	// report comes from a finished background job rather than a subagent.
 	Job string `json:"job,omitempty"`
 }
 
 func (SubAgentReport) isPart() {}
+
+// MidTurnUserNote leads a user prompt folded into a running turn. On
+// Anthropic it shares a user turn with the step's tool results, so without
+// it the prompt reads as more tool output and the model carries on with its
+// plan.
+const MidTurnUserNote = "<system_reminder>The user sent the following message while you were working. Read it before your next action, decide whether it changes your plan, and address it as you continue.</system_reminder>\n\n"
 
 // IsJob reports whether a finished background job sent the report, as
 // opposed to a subagent.
@@ -256,9 +267,9 @@ const (
 
 // PromptText is the report as the model reads it.
 func (r SubAgentReport) PromptText() string {
-	tag := subAgentReportTag
+	tag, from := subAgentReportTag, fmt.Sprintf("subagent %q", r.Label)
 	if r.IsJob() {
-		tag = jobReportTag
+		tag, from = jobReportTag, "background job "+r.Job
 	}
 	var b strings.Builder
 	b.WriteString("<" + tag)
@@ -281,7 +292,25 @@ func (r SubAgentReport) PromptText() string {
 	b.WriteString(">\n")
 	b.WriteString(r.Output)
 	b.WriteString("\n</" + tag + ">")
+	if r.MidTurn {
+		b.WriteString(midTurnReportNotePrefix)
+		fmt.Fprintf(&b, midTurnReportNote, from)
+	}
 	return b.String()
+}
+
+// midTurnReportNotePrefix separates a mid-turn report from the note that
+// follows it; the parser keys on it to recognise the note.
+const (
+	midTurnReportNotePrefix = "\n\n<system_reminder>"
+	midTurnReportNote       = "The report above from %s arrived while you were working. It is not a message from the user. Read it before your next action and decide whether it changes your plan.</system_reminder>"
+)
+
+// SameReport reports whether two parts carry the same report, ignoring how
+// it was delivered.
+func (r SubAgentReport) SameReport(other SubAgentReport) bool {
+	r.MidTurn, other.MidTurn = false, false
+	return r == other
 }
 
 // ParseSubAgentReportPrompt recovers a report from its PromptText, for
@@ -297,18 +326,24 @@ func ParseSubAgentReportPrompt(prompt string) (SubAgentReport, bool) {
 }
 
 // parseReportTag parses `<tag k1="v1" k2="v2">\nbody\n</tag>`, the shape
-// PromptText writes.
+// PromptText writes, optionally followed by the mid-turn note.
 func parseReportTag(prompt, tag string) (SubAgentReport, bool) {
 	rest, ok := strings.CutPrefix(prompt, "<"+tag)
 	if !ok {
 		return SubAgentReport{}, false
 	}
-	header, output, ok := strings.Cut(rest, ">\n")
+	header, body, ok := strings.Cut(rest, ">\n")
 	if !ok {
 		return SubAgentReport{}, false
 	}
-	output, ok = strings.CutSuffix(output, "\n</"+tag+">")
-	if !ok {
+	closing := "\n</" + tag + ">"
+	end := strings.LastIndex(body, closing)
+	if end < 0 {
+		return SubAgentReport{}, false
+	}
+	output, trailer := body[:end], body[end+len(closing):]
+	midTurn := trailer != ""
+	if midTurn && !strings.HasPrefix(trailer, midTurnReportNotePrefix) {
 		return SubAgentReport{}, false
 	}
 	report, ok := parseSubAgentReportAttrs(header)
@@ -316,6 +351,7 @@ func parseReportTag(prompt, tag string) (SubAgentReport, bool) {
 		return SubAgentReport{}, false
 	}
 	report.Output = output
+	report.MidTurn = midTurn
 	return report, true
 }
 
@@ -420,6 +456,8 @@ type Message struct {
 	IsSummaryMessage        bool
 	PrismModelID            string
 	PrismModelName          string
+	PrismModelEffortID      string
+	PrismModelEffortName    string
 	PrismHypercreditSavings *float64
 	PrismDollarSavings      *float64
 }
@@ -879,10 +917,11 @@ func (m *Message) ToAIMessage() []fantasy.Message {
 		if strings.TrimSpace(text) != "" {
 			parts = append(parts, fantasy.TextPart{Text: text})
 		}
+		// Saved names may predate tool-name cleaning.
 		for _, call := range m.ToolCalls() {
 			parts = append(parts, fantasy.ToolCallPart{
 				ToolCallID:       call.ID,
-				ToolName:         call.Name,
+				ToolName:         mcpname.WireSafe(call.Name),
 				Input:            toolCallInput(call.Input),
 				ProviderExecuted: call.ProviderExecuted,
 			})

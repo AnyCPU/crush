@@ -62,6 +62,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/notification"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
+	"github.com/charmbracelet/crush/internal/usage"
 	"github.com/charmbracelet/crush/internal/version"
 	"github.com/charmbracelet/crush/internal/workspace"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -246,6 +247,10 @@ type UI struct {
 	childSessionGeneration uint64
 	// tasks is the revision-gated index of the session's subagent runs.
 	tasks taskIndex
+
+	// wheelRemainder carries the fractional part of scaled wheel deltas so
+	// scroll speeds below 1 still accumulate into whole lines over time.
+	wheelRemainder float64
 
 	// keeps track of read files while we don't have a session id
 	sessionFileReads []string
@@ -576,6 +581,17 @@ type UI struct {
 	// no balance is rendered in either case.
 	hyperCredits *int
 
+	// usageMeters is the quota the provider behind the current model last
+	// reported, unfiltered: which meters apply to the model in use is decided
+	// when drawing, so switching models narrows the display without a
+	// refetch. Empty until a fetch lands, and empty for providers that
+	// declare no report.
+	usageMeters []usage.Meter
+	// usageProvider is the provider usageMeters was fetched for. The pair is
+	// replaced together, so switching to a model on another provider never
+	// shows limits that do not apply to it.
+	usageProvider string
+
 	// gitBranch is the workspace's checked-out branch as of the last poll,
 	// empty when there is none to show. Reading it costs a file read
 	// locally and a request in client/server mode, so renders take it from
@@ -599,6 +615,17 @@ type UI struct {
 
 // New creates a new instance of the [UI] model.
 func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
+	// Read the live config on every lookup so a reload that changes a
+	// plugin's tool is picked up by the next render.
+	chat.CustomToolLookup = func(name string) (config.CustomToolConfig, bool) {
+		cfg := com.Config()
+		if cfg == nil {
+			return config.CustomToolConfig{}, false
+		}
+		t, ok := cfg.CustomTools[name]
+		return t, ok
+	}
+
 	// Editor components
 	ta := textarea.New()
 	ta.SetStyles(com.Styles.Editor.Textarea)
@@ -691,6 +718,11 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		ui.agentModel = com.Workspace.AgentModel()
 	}
 	ui.mode = uiInputModeCode
+	if ui.agentModel.Agent == config.AgentPlan {
+		// The workspace opened in plan mode (options.default_mode), or
+		// another client of a server workspace is planning.
+		ui.mode = uiInputModePlan
+	}
 	ui.setEditorPrompt(permMode)
 	ui.randomizePlaceholders()
 	ui.textarea.Placeholder = ui.readyPlaceholder
@@ -704,7 +736,10 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 
 	desiredState := uiLanding
 	desiredFocus := uiFocusEditor
-	if com.Workspace.ShouldOnboard() {
+	// Onboard while nothing can serve a request: that includes the case
+	// where every configured provider is waiting on a sign-in, so the
+	// picker still lists their models and selecting one opens the sign-in.
+	if com.Workspace.ShouldOnboard() || !com.Config().HasUsableSelection() {
 		desiredState = uiOnboarding
 	} else if n, _ := com.Workspace.ProjectNeedsInitialization(); n {
 		desiredState = uiInitialize
@@ -777,6 +812,10 @@ func (m *UI) Init() tea.Cmd {
 	if m.com.IsHyper() {
 		cmds = append(cmds, m.fetchHyperCredits())
 	}
+	// Same for a plan that reports its remaining quota: show it from the
+	// first frame and keep it fresh. The fetch is a no-op unless the current
+	// model's provider declares where to read it.
+	cmds = append(cmds, m.fetchUsage(), m.usageTicker())
 	// The branch is shown from the first frame on, so read it now and keep
 	// polling for checkouts made outside Crush.
 	cmds = append(cmds, m.fetchGitBranch(), m.gitBranchTicker())
@@ -930,6 +969,25 @@ func (m *UI) loadCustomCommands() tea.Cmd {
 		customCommands = append(customCommands, commands.FromSkillCatalog(skillEntries)...)
 		return userCommandsLoadedMsg{Commands: customCommands}
 	}
+}
+
+// scaledWheelLines converts a coalesced wheel delta into whole scroll lines
+// using the configured scroll speed multiplier. Fractional results below one
+// line are accumulated so sub-1 speeds still scroll over successive events.
+// A change of scroll direction drops the leftover fraction, matching the
+// wheel filter restarting its count on a direction flip.
+func (m *UI) scaledWheelLines(delta float64) int {
+	speed := config.DefaultScrollSpeed
+	if cfg := m.com.Config(); cfg != nil && cfg.Options != nil {
+		speed = cfg.Options.TUI.ScrollSpeedValue()
+	}
+	if m.wheelRemainder != 0 && (delta > 0) != (m.wheelRemainder > 0) {
+		m.wheelRemainder = 0
+	}
+	scaled := delta*speed + m.wheelRemainder
+	lines := int(scaled)
+	m.wheelRemainder = scaled - float64(lines)
+	return lines
 }
 
 // applyChatScroll scrolls the chat by lines and, if the selection is then
@@ -1092,9 +1150,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 		if cmd := m.refreshChildSessions(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		if cmd := m.restoreModelFromSession(msgs); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 		if cmd := m.autoExpandPillsIfReasonable(); cmd != nil {
@@ -1598,15 +1653,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
-		// Otherwise handle mouse wheel for chat. Use the coalesced delta
-		// directly as the line count. Terminals like Ghostty send DeltaY=3
-		// per physical wheel tick (matching their native scrollback), while
-		// others send DeltaY=1.
+		// Otherwise handle mouse wheel for chat. The coalesced delta is
+		// scaled by the configured scroll speed before being used as the line
+		// count. Terminals like Ghostty send DeltaY=3 per physical wheel tick
+		// (matching their native scrollback), while others send DeltaY=1.
 		switch m.state {
 		case uiChat:
 			// When sidebar is focused, route wheel events to sidebar scrolling.
 			if m.focus == uiFocusSidebar {
-				lines := int(msg.DeltaY)
+				lines := m.scaledWheelLines(msg.DeltaY)
 				if lines != 0 {
 					m.sidebarOffset = max(0, min(m.sidebarOffset+lines, m.sidebarMaxOffsetVal))
 					m.sidebarScrollbarSeq++
@@ -1618,7 +1673,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.DeltaX != 0 {
 				m.chat.ScrollSelectedShellHorizontal(int(msg.DeltaX))
 			}
-			lines := int(msg.DeltaY)
+			lines := m.scaledWheelLines(msg.DeltaY)
 			if lines == 0 {
 				break
 			}
@@ -1736,6 +1791,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.fetchHyperCredits())
 		}
 		cmds = append(cmds, m.hyperCreditsTicker())
+	case usageUpdatedMsg:
+		m.usageMeters = msg.meters
+		m.usageProvider = msg.provider
+	case usagePollMsg:
+		// Quota moves as the plan is spent, which is during a session, so
+		// this is not skipped while the agent is busy: one small read per
+		// minute keeps the figures honest instead of stale until idle.
+		cmds = append(cmds, m.fetchUsage())
+		cmds = append(cmds, m.usageTicker())
 	case gitBranchUpdatedMsg:
 		m.gitBranch = msg.branch
 	case nerdFontsMsg:
@@ -3129,85 +3193,17 @@ func (m *UI) gitBranchPollDelay() time.Duration {
 	return gitBranchPollInterval
 }
 
-// restoreModelFromSession checks the last assistant message in the
-// loaded session and, if it used a different provider/model than the
-// current config, restores that model/provider provided it is still
-// available. Returns a tea.Cmd that rebuilds the agent models if a
-// switch was made, or nil if no switch was needed.
-func (m *UI) restoreModelFromSession(msgs []message.Message) tea.Cmd {
-	var lastAssistant *message.Message
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == message.Assistant && !msgs[i].IsSummaryMessage {
-			lastAssistant = &msgs[i]
-			break
-		}
-	}
-	if lastAssistant == nil || lastAssistant.Provider == "" || lastAssistant.Model == "" {
-		return nil
-	}
-
-	cfg := m.com.Config()
-	if cfg == nil {
-		return nil
-	}
-
-	currentLarge := cfg.Models[config.SelectedModelTypeLarge]
-	if currentLarge.Provider == lastAssistant.Provider && currentLarge.Model == lastAssistant.Model {
-		return nil
-	}
-
-	if !cfg.IsModelAvailable(lastAssistant.Provider, lastAssistant.Model) {
-		slog.Debug("Skipping model restoration: provider/model not available",
-			"provider", lastAssistant.Provider,
-			"model", lastAssistant.Model)
-		return nil
-	}
-
-	selectedModel := config.SelectedModel{
-		Provider: lastAssistant.Provider,
-		Model:    lastAssistant.Model,
-	}
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeLarge, selectedModel); err != nil {
-		slog.Error("Failed to restore model from session", "error", err)
-		return nil
-	}
-
-	m.applyThemeForProvider(lastAssistant.Provider)
-
-	if _, ok := cfg.Models[config.SelectedModelTypeSmall]; !ok {
-		smallModel := m.com.Workspace.GetDefaultSmallModel(lastAssistant.Provider)
-		if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeSmall, smallModel); err != nil {
-			slog.Error("Failed to set small model during session restore", "error", err)
-		}
-	}
-
-	return m.updateAgentModelCmd(func() tea.Msg {
-		if err := m.com.Workspace.UpdateAgentModel(context.TODO()); err != nil {
-			return util.ReportError(err)()
-		}
-		slog.Info("Restored model from session",
-			"provider", lastAssistant.Provider,
-			"model", lastAssistant.Model)
-		return nil
-	})
-}
-
 // updateCoderModel applies change to the coder model's settings, saves them
 // and rebuilds the agent's models. change returns the message to report.
 func (m *UI) updateCoderModel(change func(*config.SelectedModel) string) tea.Cmd {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return util.ReportError(errors.New("configuration not found"))
-	}
-
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
+	current, ok := m.currentModel()
 	if !ok {
 		return util.ReportError(errors.New("agent configuration not found"))
 	}
 
-	model := cfg.Models[agentCfg.Model]
+	model := current.ModelCfg
 	info := change(&model)
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, agentCfg.Model, model); err != nil {
+	if err := saveModelPick(m.com.Workspace, m.currentSessionID(), config.SelectedModelTypeLarge, model); err != nil {
 		return util.ReportError(err)
 	}
 
@@ -3233,26 +3229,23 @@ func (m *UI) toggleThinking() tea.Cmd {
 
 // cycleReasoningEffort advances the coder model's reasoning effort to its
 // next configured level, wrapping around. Models that reason without levels
-// toggle thinking instead. Changes persist globally, like the reasoning
-// effort dialog.
+// toggle thinking instead. The change is saved like any other model pick:
+// it applies to the current session and becomes the default for new ones.
 func (m *UI) cycleReasoningEffort() tea.Cmd {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return util.ReportError(errors.New("configuration not found"))
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
+	// Read the session's model, as updateCoderModel writes it: another
+	// session may run on a different model than the global default.
+	active, ok := m.currentModel()
 	if !ok {
 		return util.ReportError(errors.New("agent configuration not found"))
 	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	if model == nil {
-		return util.ReportError(fmt.Errorf("model %q not found", agentCfg.Model))
+	model, sel := active.CatwalkCfg, active.ModelCfg
+	if model.ID == "" {
+		return util.ReportError(fmt.Errorf("model %q not found", sel.Model))
 	}
 	if !model.CanReason() {
 		return util.ReportInfo("This model does not support reasoning")
 	}
 
-	sel := cfg.Models[agentCfg.Model]
 	levels := model.ReasoningEffortLevels()
 	if len(levels) == 0 {
 		if model.Reasoning.Thinking != catwalk.ThinkingToggleable {
@@ -3334,12 +3327,34 @@ func (m *UI) handleSelectModel(msg dialog.ActionSelectModel) tea.Cmd {
 		}
 	}
 
-	if !isConfigured() || msg.ReAuthenticate {
+	// A provider that declares an OAuth flow but has not signed in yet can
+	// serve nothing: picking one of its models opens the sign-in rather than
+	// trying to build a client with no credential.
+	var needsSignIn bool
+	if providerCfg, ok := cfg.Providers.Get(providerID); ok {
+		needsSignIn = providerCfg.NeedsSignIn()
+		// The placeholder picked from the list, not handed back by a
+		// finished sign-in: the catalog is still locked, so sign in again.
+		if msg.Model.Model == "" && !m.dialog.ContainsDialog(dialog.OAuthID) &&
+			!slices.ContainsFunc(providerCfg.Models, func(model catwalk.Model) bool { return model.Name != "" }) {
+			needsSignIn = true
+		}
+	}
+
+	if !isConfigured() || needsSignIn || msg.ReAuthenticate {
 		m.dialog.CloseDialog(dialog.ModelsID)
 		if cmd := m.openAuthenticationDialog(msg.Provider, msg.Model, msg.ModelType); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 		return tea.Batch(cmds...)
+	}
+
+	// The sign-in placeholder's hand-off: the login just completed, so
+	// reopen the list to pick from the catalog it unlocked.
+	if msg.Model.Model == "" {
+		m.dialog.CloseDialog(dialog.ModelsID)
+		m.dialog.CloseDialog(dialog.OAuthID)
+		return m.openModelsDialog()
 	}
 
 	// A ChatGPT or Grok sign-in swaps the provider's catalog for the one
@@ -3362,10 +3377,23 @@ func (m *UI) handleSelectModel(msg dialog.ActionSelectModel) tea.Cmd {
 		}
 	}
 
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, msg.ModelType, msg.Model); err != nil {
+	// A large pick also switches the session it was made in; other
+	// sessions keep their models.
+	sessionID := ""
+	if msg.ModelType == config.SelectedModelTypeLarge && !isOnboarding {
+		sessionID = m.currentSessionID()
+	}
+	if err := saveModelPick(m.com.Workspace, sessionID, msg.ModelType, msg.Model); err != nil {
 		cmds = append(cmds, util.ReportError(err))
 	} else {
 		if msg.ModelType == config.SelectedModelTypeLarge {
+			// The plan's limits belong to the model in use, so drop the
+			// previous provider's figures at once and read the new
+			// provider's rather than letting them sit until the next poll.
+			// A sign-in ends here too, which is when the limits first
+			// become readable at all.
+			m.usageMeters, m.usageProvider = nil, ""
+			cmds = append(cmds, m.fetchUsage())
 			// Swap the theme live based on the newly selected large
 			// model's provider. Skipped when the provider resolves to
 			// the already-active theme, which avoids a full markdown
@@ -3467,7 +3495,20 @@ func (m *UI) openAuthenticationDialog(provider catwalk.Provider, model config.Se
 			dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
 		}
 	default:
-		dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+		// A provider that declares its own OAuth flow, which is how plugin
+		// providers sign in, gets the generic dialog. One that is already
+		// usable with an API key keeps the key editor.
+		providerCfg, known := m.com.Config().Providers.Get(string(provider.ID))
+		declaredOAuth := known && providerCfg.UsesOAuth()
+		switch {
+		case declaredOAuth && providerCfg.OAuthToken == nil &&
+			providerCfg.HasAPIKey(m.com.Workspace.Resolver()):
+			dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+		case declaredOAuth:
+			dlg, cmd = dialog.NewOAuthGeneric(m.com, isOnboarding, provider, model, modelType, providerCfg.Auth)
+		default:
+			dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+		}
 	}
 
 	if m.dialog.ContainsDialog(dlg.ID()) {
@@ -3497,8 +3538,17 @@ func (m *UI) openAuthenticationDialogWithMethod(provider catwalk.Provider, model
 			dlg, cmd = dialog.NewOAuthOpenAI(m.com, isOnboarding, provider, model, modelType)
 		case catwalk.InferenceProviderXAI:
 			dlg, cmd = dialog.NewOAuthGrok(m.com, isOnboarding, provider, model, modelType)
+		default:
+			if providerCfg, ok := m.com.Config().Providers.Get(string(provider.ID)); ok && providerCfg.UsesOAuth() {
+				dlg, cmd = dialog.NewOAuthGeneric(m.com, isOnboarding, provider, model, modelType, providerCfg.Auth)
+			}
 		}
 	} else {
+		dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+	}
+	if dlg == nil {
+		// No flow is configured for this provider, so there is nothing to
+		// open: fall back to the key prompt rather than a missing dialog.
 		dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
 	}
 
@@ -4073,9 +4123,11 @@ func (m *UI) drawHeader(scr uv.Screen, area uv.Rectangle) {
 		area.Dx(),
 		m.lspErrorCount(),
 		m.hyperCredits,
+		m.usageForCurrentModel(),
 		m.gitBranchLabel(),
 		m.subAgentsRunning,
 		m.backgroundJobs,
+		m.currentContextWindow(),
 	)
 }
 
@@ -4675,51 +4727,6 @@ func (m *UI) inlineFocusHelp() key.Binding {
 	return tab
 }
 
-func (m *UI) currentModelSupportsImages() bool {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return false
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return false
-	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	return model != nil && model.Capabilities.Vision
-}
-
-func (m *UI) currentModelSupportsAudio() bool {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return false
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return false
-	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	return model != nil && model.Capabilities.Audio
-}
-
-// currentModelMaxAttachments returns the maximum number of attachments the
-// current model accepts in a single request. Zero means the provider does
-// not enforce a hard limit.
-func (m *UI) currentModelMaxAttachments() int {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return 0
-	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return 0
-	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	if model == nil {
-		return 0
-	}
-	return model.MaxAttachments
-}
-
 // attachmentsLimitReached reports whether the current model's attachment
 // limit is already exhausted by the pending attachments.
 func (m *UI) attachmentsLimitReached() bool {
@@ -4991,10 +4998,11 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		// ------
 		// help
 		// The blank row above the header is the first thing a short
-		// terminal gives up, before any landing content. The model info
-		// is usually two rows; layout must not render it to find out.
+		// terminal gives up, before any landing content, and only when
+		// the full landing layout does not fit without it.
 		mainRows := appRect.Dy() - landingHeaderHeight - editorHeight
-		if appRect.Min.Y > area.Min.Y && mainRows < landingFullHeight(2) {
+		modelRows := lipgloss.Height(m.modelInfo(appRect.Dx()))
+		if appRect.Min.Y > area.Min.Y && mainRows < landingFullHeight(modelRows) {
 			appRect.Min.Y--
 		}
 		var headerRect, mainRect image.Rectangle
@@ -5128,15 +5136,20 @@ const (
 )
 
 // fitInlineEditorHeight caps the height of an active inline editor so it
-// never claims more than the space it shares with the pane above it. The
-// pane keeps reserve rows while the editor still has inlineEditorMinHeight;
-// below that the editor wins, but never more than avail. The textarea is
-// sized by its own limits and passes through unchanged.
+// never claims more than the space it shares with the pane above it. An
+// editor that fits keeps its full height. One that does not has to scroll
+// anyway, so the pane keeps reserve rows while the editor still has
+// inlineEditorMinHeight; below that the editor wins, but never more than
+// avail. The textarea is sized by its own limits and passes through
+// unchanged.
 func (m *UI) fitInlineEditorHeight(editorHeight, avail, reserve int) int {
 	if m.activeInline == nil {
 		return editorHeight
 	}
 	avail = max(0, avail)
+	if editorHeight <= avail {
+		return max(0, editorHeight)
+	}
 	limit := max(avail-reserve, min(avail, inlineEditorMinHeight))
 	return max(0, min(editorHeight, limit))
 }
@@ -5392,7 +5405,7 @@ func (m *UI) toggleInputMode() tea.Cmd {
 	if m.yoloActive() {
 		// Third step: YOLO, or a palette-chosen sysadmin, back to code.
 		m.setYolo(false)
-		return util.ReportInfo("input mode: code")
+		return util.CmdHandler(util.InfoMsg{Type: util.InfoTypeCode, Msg: codeModeBannerMsg})
 	}
 	return m.setInputMode(uiInputModePlan)
 }
@@ -5419,6 +5432,7 @@ const (
 	planModeBannerMsg     = "Plan with Crush before generating any code."
 	yoloModeBannerMsg     = "System level commands stay blocked. The rest run unprompted."
 	sysadminModeBannerMsg = "All commands are unblocked. Use wisely."
+	codeModeBannerMsg     = "Back to coding. Tools that need permission ask first."
 )
 
 func (m *UI) setInputMode(target uiInputMode) tea.Cmd {
@@ -5479,7 +5493,7 @@ func (m *UI) applyModeSwitch(msg modeSwitchedMsg) []tea.Cmd {
 	case msg.perm == permission.PermissionModeYolo:
 		cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypeYolo, Msg: yoloModeBannerMsg}))
 	default:
-		cmds = append(cmds, util.ReportInfo("input mode: code"))
+		cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypeCode, Msg: codeModeBannerMsg}))
 	}
 	return cmds
 }
@@ -6604,18 +6618,23 @@ func (m *UI) handlePlanHandoff(rc notify.RunComplete) tea.Cmd {
 	return nil
 }
 
-// resetPlanModeState drops any pending plan handoff and, when plan mode is
-// active, switches back to code mode. Used when the UI moves to a different
-// session, since plan mode is scoped to the session it was enabled in. Plan
-// mode followed from another client is kept: the agent is shared, so
-// switching it back would end planning in the client that enabled it.
+// resetPlanModeState drops any pending plan handoff and switches back to the
+// default input mode (code, or plan when options.default_mode says so). Used
+// when the UI moves to a different session, since plan mode is scoped to the
+// session it was enabled in. A mode followed from another client is kept:
+// the agent is shared, so switching it back would end planning in the
+// client that enabled it.
 func (m *UI) resetPlanModeState() tea.Cmd {
 	m.setPlanReadyPending("")
 	if _, ok := m.activeInline.(*dialog.PlanHandoffInline); ok {
 		m.activeInline = nil
 		m.textarea.Focus()
 	}
-	if m.mode != uiInputModePlan || m.modeAdopted {
+	target := uiInputModeCode
+	if cfg := m.com.Config(); cfg != nil && cfg.Options.StartsInPlanMode() {
+		target = uiInputModePlan
+	}
+	if m.mode == target || m.modeAdopted {
 		return nil
 	}
 	// The backend rejects agent switches while a run is active (409). When
@@ -6625,7 +6644,7 @@ func (m *UI) resetPlanModeState() tea.Cmd {
 	if m.isAgentBusy() {
 		return nil
 	}
-	return m.setInputMode(uiInputModeCode)
+	return m.setInputMode(target)
 }
 
 // setPlanReadyPending records (or clears, with an empty ID) the session that
@@ -7065,12 +7084,16 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	version := s.CompactDetails.Version.Width(width).AlignHorizontal(lipgloss.Right).Render(version.Version)
 
 	// Spacers go first when the terminal is short, so the sections keep
-	// as many rows as possible.
+	// as many rows as possible. The sections normally leave a spare row
+	// so the panel stops short of the editor; a short terminal spends it
+	// on an item too.
 	detailsHeader := lipgloss.JoinVertical(lipgloss.Left, title, "", m.modelInfo(width), "")
 	remainingHeight := height - lipgloss.Height(detailsHeader) - lipgloss.Height(version)
+	sectionChrome := 3 // section title, spacing and the spare row
 	if remainingHeight < 3 {
 		detailsHeader = lipgloss.JoinVertical(lipgloss.Left, title, m.modelInfo(width))
 		remainingHeight = height - lipgloss.Height(detailsHeader) - lipgloss.Height(version)
+		sectionChrome = 2
 	}
 
 	const maxSectionWidth = 50
@@ -7082,7 +7105,7 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 		columns++
 	}
 	sectionWidth := max(1, min(maxSectionWidth, (width-(columns-1))/columns)) // one space between columns
-	maxItemsPerSection := remainingHeight - 2                                 // Account for section title and spacing
+	maxItemsPerSection := remainingHeight - sectionChrome
 
 	var sections string
 	if maxItemsPerSection >= 1 {
